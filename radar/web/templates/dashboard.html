@@ -9,7 +9,7 @@
      browser cannot answer it from the copy it cached before the upgrade. #}
   <link rel="stylesheet" href="/static/radar.css?v={{ css_version }}" />
 </head>
-<body>
+<body{% if request.state.accounts %} hx-headers='{"X-CSRF-Token": "{{ request.state.csrf }}"}'{% endif %}>
   <header class="topbar">
     <div class="brand">
       <span class="dot"></span> radar
@@ -24,7 +24,7 @@
       <label class="model-pick" title="The model the next AI run from this board uses. Runs already going keep theirs.">
         🧠
         <select id="model-pick"
-                onchange="fetch('/model?model=' + encodeURIComponent(this.value), {method: 'POST'})">
+                onchange="fetch('/model?model=' + encodeURIComponent(this.value), {method: 'POST', headers: {'X-CSRF-Token': '{{ request.state.csrf }}'}})">
           <option value="">settings default</option>
           {% for m in models %}
           <option value="{{ m.id }}"{% if m.id == chosen_model %} selected{% endif %}>{{ m.label }}</option>
@@ -46,6 +46,7 @@
       </button>
       {% endif %}
       auto-refresh 60s · poll every {{ poll_interval_minutes }}m
+      {% include "_account_menu.html" %}
     </div>
   </header>
 

@@ -1,0 +1,9 @@
+[Unit]
+Description=Update the repositories radar's skills read (~/repos)
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/radar/env
+ExecStart=%h/radar/deploy/pull-repos.sh
+StandardOutput=append:%h/radar-data/logs/pull-repos.log
+StandardError=append:%h/radar-data/logs/pull-repos.log

@@ -1,0 +1,23 @@
+# HTTPS in front of radar. Copy to ~/radar-config/Caddyfile.
+# radar takes its own port (8443) so the server's 80/443 stay free for the other apps there.
+# An internal name has no public DNS, so Caddy signs with its own CA (`tls internal`);
+# browsers warn once unless the Caddy root (~/.local/share/caddy/pki/authorities/local/root.crt)
+# is trusted. With a company certificate instead: `tls /path/cert.pem /path/key.pem`.
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+}
+
+https://radar.example.internal:8443 {
+	tls internal
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	# the run panels stream (Server-Sent Events): never buffer them
+	reverse_proxy 127.0.0.1:8078 {
+		flush_interval -1
+	}
+}

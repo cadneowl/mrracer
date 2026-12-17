@@ -1,0 +1,21 @@
+{# The signed-in account and its links, in the top bar of every page. Without
+   accounts (auth.mode none) only Settings shows: the board is one person's. #}
+{% set account = request.state.account %}
+<nav class="account-menu">
+  {% if releases_enabled %}<a href="/releases" title="Release tracking: milestones, managers, delivery health">🚀 Releases</a>{% endif %}
+  {% if account %}
+    <a href="/account/password" title="Your account: password, name, GitLab username">
+      👤 {{ account.display_name or account.name }}{% if account.is_admin %} <span class="badge">admin</span>{% endif %}
+    </a>
+    {% if account.is_admin %}
+      <a href="/admin/users">Users</a>
+      <a href="/settings">Settings</a>
+    {% endif %}
+    <form method="post" action="/logout" class="inline">
+      <input type="hidden" name="csrf" value="{{ request.state.csrf }}">
+      <button type="submit" class="link-btn">Sign out</button>
+    </form>
+  {% elif not request.state.accounts %}
+    <a href="/settings">⚙ Settings</a>
+  {% endif %}
+</nav>

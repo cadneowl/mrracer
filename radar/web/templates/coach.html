@@ -7,13 +7,13 @@
   <script src="/static/htmx.min.js"></script>
   <link rel="stylesheet" href="/static/radar.css?v={{ css_version }}" />
 </head>
-<body>
+<body{% if request.state.accounts %} hx-headers='{"X-CSRF-Token": "{{ request.state.csrf }}"}'{% endif %}>
   <header class="topbar">
     <div class="brand">
       <span class="dot"></span> radar
       <span class="subtitle">coach view · manager only</span>
     </div>
-    <div class="meta"><a class="foot-link" href="/">← board</a> · auto-refresh 60s</div>
+    <div class="meta"><a class="foot-link" href="/">← board</a> · auto-refresh 60s {% include "_account_menu.html" %}</div>
   </header>
 
   <main id="coach" hx-get="/coach/partial" hx-trigger="every 60s" hx-swap="innerHTML">

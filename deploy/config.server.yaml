@@ -1,0 +1,47 @@
+# radar on a shared server (a shared server). Copy to ~/radar-config/config.yaml and edit;
+# after that, admins change it from Settings in the browser.
+# Paths are the server's: the repositories skills read are cloned under ~/repos.
+
+auth:
+  mode: password          # everyone signs in; create the first admin with `radar users add <name> --admin`
+  session_days: 14
+  trusted_proxies: [127.0.0.1]   # Caddy, on this machine
+
+gitlab:
+  projects:
+    - group/project
+  poll_interval_minutes: 10
+
+database:
+  path: /home/REPLACE_USER/radar-data/radar.db   # absolute: radar's working folder is not config's
+
+calendar:
+  workdays: [mon, tue, wed, thu, fri]
+  work_hours: {start: "09:00", end: "18:00"}
+  default_timezone: America/New_York
+
+slas:
+  - match: {}
+    first_response_business_hours: 16
+    approval_business_hours: 24
+
+waive:
+  draft: true
+  labels: ["blocked", "do-not-review"]
+
+# Skills: uncomment once the server has the `claude` CLI signed in to the gateway account
+# (gateway.config_dir) and ~/repos/hub-backend is cloned — radar refuses to start until both exist.
+# Or add them later from Settings → Gateway / Skills.
+# Every skill runs on this server as radar's user, with the gateway below.
+# gateway:
+#   base_url: https://llm.example.com
+#   config_dir: ~/.claude-llmlabs
+
+# skills:
+#   - name: review
+#     enabled: true
+#     command: 'claude -p --permission-mode dontAsk --disallowedTools "ListAgents SendMessage" --output-format stream-json --verbose "/hub-backend-skills:arch-review"'
+#     source: ~/repos/hub-backend
+#     checkout: worktree
+#     include_context: true
+#     timeout_seconds: 2600

@@ -1,0 +1,67 @@
+{% extends "page.html" %}
+{% block title %}Users — radar{% endblock %}
+{% block subtitle %}users{% endblock %}
+{% block body %}
+<section class="card">
+  <h1>Users</h1>
+  <p class="hint">A member sees the board and runs skills. An admin also manages users and Settings.
+    A new account, or a reset, gets a temporary password shown once here: hand it over, and they choose their own at first sign-in.</p>
+  <p class="hint">Single sign-on finds an account by its <b>company e-mail</b>: fill it in for existing accounts before people sign in, so they keep their account.
+    If someone already got a second, empty account that way, use <b>Merge into…</b> on it to fold it into their old one.</p>
+  <div id="users-flash" class="flash" hidden></div>
+  <table class="users">
+    <thead><tr><th>User</th><th>Display name</th><th>GitLab</th><th>Company e-mail</th><th>Role</th><th>Last sign-in</th><th></th></tr></thead>
+    <tbody>
+    {% for u in users %}
+      <tr data-name="{{ u.name }}" class="{% if u.disabled %}disabled{% endif %}">
+        <td><b>{{ u.name }}</b>{% if u.disabled %} <span class="badge muted">disabled</span>{% endif %}
+            {% if u.must_change_password %} <span class="badge muted" title="has not chosen a password yet">temporary password</span>{% endif %}</td>
+        <td><input data-field="display" value="{{ u.display_name }}" maxlength="80"></td>
+        <td><input data-field="gitlab" value="{{ u.gitlab_username }}" placeholder="gitlab username"></td>
+        <td><input data-field="email" type="email" value="{{ u.email or '' }}" placeholder="name@company.com"
+                   title="Single sign-on finds this account by this address">
+            {% if u.sso_subject %}<span class="badge muted" title="has signed in with single sign-on">SSO</span>{% endif %}</td>
+        <td>
+          <label class="check"><input type="checkbox" data-field="admin" {% if u.is_admin %}checked{% endif %}
+            {% if u.name == request.state.account.name %}disabled title="you cannot take your own admin rights"{% endif %}> admin</label>
+        </td>
+        <td class="muted">{{ (u.last_login_at or "never")[:16].replace("T", " ") }}</td>
+        <td class="actions">
+          <button data-act="save">Save</button>
+          {% if u.name != request.state.account.name %}
+          <button data-act="reset">Reset password</button>
+          <button data-act="disable">{% if u.disabled %}Enable{% else %}Disable{% endif %}</button>
+          <select data-field="into" title="Fold this account into another: that one keeps its name, role and history and takes over this sign-in">
+            <option value="">Merge into…</option>
+            {% for o in users if o.name != u.name %}<option value="{{ o.name }}">{{ o.name }}</option>{% endfor %}
+          </select>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+<section class="card">
+  <h2>Add a user</h2>
+  <form id="add-user" class="row-form">
+    <label>User name <input name="name" required pattern="[a-z0-9][a-z0-9._\-]{1,39}" placeholder="jdoe"></label>
+    <label>Display name <input name="display_name" placeholder="Jane Doe"></label>
+    <label>GitLab username <input name="gitlab_username" placeholder="jdoe"></label>
+    <label class="check"><input type="checkbox" name="admin"> admin</label>
+    <button type="submit" class="primary">Add</button>
+  </form>
+</section>
+{% if log %}
+<section class="card">
+  <h2>Recent account changes</h2>
+  <table class="audit">
+    {% for e in log %}
+    <tr><td class="muted">{{ e.at[:16].replace("T", " ") }}</td><td>{{ e.user }}</td><td>{{ e.action[5:] }}</td>
+        <td class="muted">{{ e.detail | tojson }}</td></tr>
+    {% endfor %}
+  </table>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="/static/users.js?v={{ users_js_version }}"></script>{% endblock %}

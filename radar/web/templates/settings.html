@@ -1,0 +1,76 @@
+{% extends "page.html" %}
+{% block title %}Settings — radar{% endblock %}
+{% block subtitle %}settings{% endblock %}
+{% block body %}
+<div class="settings-head card">
+  <div>
+    <h1>Settings</h1>
+    <p class="hint">Everything in <code>{{ path }}</code>. A save is checked the way <code>radar validate</code> checks the file,
+      keeps its comments, leaves the previous file as <code>config.yaml.bak</code> and is recorded under History.
+      radar reads the file at start: <b>restart to apply</b>.
+      Credentials are never in this file: they come from the environment (below).</p>
+  </div>
+  <div class="restart-box">
+    {% if pending %}<p class="pending" id="pending">⚠ {{ pending }}</p>{% else %}<p class="pending" id="pending" hidden></p>{% endif %}
+    {% if can_restart %}
+      <button id="restart" class="primary" {% if not pending %}hidden{% endif %}>Restart radar to apply</button>
+      {% if busy %}<p class="hint">Running now: {{ busy | join(", ") }} — a restart waits for them.</p>{% endif %}
+    {% else %}
+      <p class="hint" id="restart-hint" {% if not pending %}hidden{% endif %}>This radar was not started by <code>radar serve</code>: restart it yourself.</p>
+    {% endif %}
+  </div>
+</div>
+
+<div id="flash" class="flash" hidden></div>
+
+<div class="settings-layout">
+  <nav class="settings-nav" id="settings-nav"></nav>
+  <div class="settings-main">
+    <div id="settings-forms"></div>
+
+    <section class="card settings-section" id="sec-yaml" data-tab="yaml" hidden>
+      <h2>config.yaml (whole file)</h2>
+      <p class="hint">For anything the forms cannot say. Saved the same way: checked first, nothing written if radar would not load it.</p>
+      <textarea id="yaml-text" class="code" rows="40" spellcheck="false"></textarea>
+      <div class="buttons"><button id="yaml-check">Check</button> <button id="yaml-save" class="primary">Save file</button></div>
+    </section>
+
+    <section class="card settings-section" id="sec-env" data-tab="env" hidden>
+      <h2>Environment</h2>
+      <p class="hint">Credentials radar reads from its environment (the server's <code>.env</code> or service environment file), never from config.yaml.
+        Shown as set or not, never their values. A change there needs a restart too.</p>
+      <table class="env">
+        {% for e in env %}
+        <tr><td><code>{{ e.name }}</code></td><td>{{ e.label }}</td>
+            <td>{% if e.set %}<span class="ok-dot">● set</span>{% else %}<span class="muted">○ not set</span>{% endif %}</td></tr>
+        {% endfor %}
+      </table>
+    </section>
+
+    <section class="card settings-section" id="sec-history" data-tab="history" hidden>
+      <h2>History</h2>
+      {% if not history %}<p class="hint">No changes saved from this page yet.</p>{% endif %}
+      {% for e in history %}
+      <details class="history">
+        <summary><span class="muted">{{ e.at[:19].replace("T", " ") }} UTC</span> · <b>{{ e.user }}</b> ·
+          {% if e.action == "settings.restart" %}restarted radar{% else %}saved {{ (e.detail.blocks or []) | join(", ") }}{% endif %}</summary>
+        {% if e.detail.diff %}<pre class="diff">{{ e.detail.diff }}</pre>{% endif %}
+      </details>
+      {% endfor %}
+    </section>
+  </div>
+</div>
+
+<div class="save-bar" id="save-bar" hidden>
+  <span id="dirty-list"></span>
+  <button id="discard">Discard</button>
+  <button id="check">Check</button>
+  <button id="save" class="primary">Save</button>
+</div>
+
+{% if unknown %}
+<p class="hint card">config.yaml also has {{ unknown | join(", ") }}, which radar does not read. They are kept as they are.</p>
+{% endif %}
+<script type="application/json" id="settings-data">{{ data }}</script>
+{% endblock %}
+{% block scripts %}<script src="/static/settings.js?v={{ settings_js_version }}"></script>{% endblock %}

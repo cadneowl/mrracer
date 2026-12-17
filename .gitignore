@@ -33,3 +33,6 @@ config.yaml
 # coverage
 .coverage
 htmlcov/
+
+# deploy target of this checkout (hostnames stay out of the repository)
+deploy/local.env
