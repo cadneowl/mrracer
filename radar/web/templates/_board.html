@@ -2,6 +2,14 @@
 <section class="people">
   <span class="people-label">View:</span>
   <a class="pill {% if view.kind == 'all' %}pill-active{% endif %}" href="/?view=">All MRs</a>
+  {% if my_team %}
+    {% set tip = my_team.size ~ " people report to " ~ my_team.manager ~ " on EKB's org chart"
+       ~ (", no GitLab account found for: " ~ my_team.unmatched | join(", ") if my_team.unmatched else "") %}
+    <a class="pill pill-team pill-mine {% if view.token == 'myteam:authored' %}pill-active{% endif %}"
+       href="/?view=myteam:authored" title="MRs opened by your direct reports · {{ tip }}">My team · authored</a>
+    <a class="pill pill-team pill-mine {% if view.token == 'myteam:review' %}pill-active{% endif %}"
+       href="/?view=myteam:review" title="MRs with one of your direct reports asked to review · {{ tip }}">My team · to review</a>
+  {% endif %}
   {% for team in teams %}
     {% set authored = 'team:' ~ team ~ ':authored' %}
     {% set toreview = 'team:' ~ team ~ ':review' %}
@@ -19,6 +27,35 @@
   </a>
   {% endfor %}
 </section>
+
+{% set v = my_team.viewing if my_team else None %}
+{% if v and view.token.startswith('myteam:') %}
+<nav class="org-strip" aria-label="teams under you">
+  <span class="people-label">Team:</span>
+  <a class="org-crumb {% if v.mine %}org-here{% endif %}" href="/?view=myteam:{{ v.mode }}">You</a>
+  {% for p in v.path %}
+    <span class="org-sep">›</span>
+    <a class="org-crumb {% if loop.last %}org-here{% endif %}"
+       href="/?view=myteam:{{ v.mode }}:{{ p.key | urlencode }}">{{ p.name }}</a>
+  {% endfor %}
+  <span class="muted org-count" title="{{ ('no GitLab account found for: ' ~ v.unmatched | join(', ')) if v.unmatched else 'everyone found on GitLab' }}">
+    · {{ v.size }} direct report{{ '' if v.size == 1 else 's' }}{% if v.unmatched %}, {{ v.unmatched | length }} not on GitLab{% endif %}</span>
+  {% if not v.mine %}
+    {% set here = (v.path | last).key | urlencode %}
+    <a class="pill pill-team {% if v.mode == 'authored' %}pill-active{% endif %}"
+       href="/?view=myteam:authored:{{ here }}">authored</a>
+    <a class="pill pill-team {% if v.mode == 'review' %}pill-active{% endif %}"
+       href="/?view=myteam:review:{{ here }}">to review</a>
+  {% endif %}
+  {% if v.subs %}
+    <span class="people-label org-subs-label">Teams under {{ 'you' if v.mine else v.manager }}:</span>
+    {% for t in v.subs %}
+      <a class="pill pill-team" href="/?view=myteam:{{ v.mode }}:{{ t.key | urlencode }}"
+         title="{{ t.name }}'s {{ t.size }} direct report{{ '' if t.size == 1 else 's' }}">{{ t.name }} <span class="pill-count">{{ t.size }}</span></a>
+    {% endfor %}
+  {% endif %}
+</nav>
+{% endif %}
 
 {% if view.kind != 'all' %}
 <h2 class="view-title">{{ view.label }}

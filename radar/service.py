@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from datetime import UTC, datetime
 
-from .config import Config
+from .config import Config, Team
 from .db import Database
 from .derive import (
     CHIP_AT_RISK,
@@ -135,7 +135,9 @@ def _filter_obligations(rows: list[dict], keep) -> list[dict]:
     return out
 
 
-def _parse_view(token: str | None, config: Config) -> tuple[str, object, str]:
+def _parse_view(
+    token: str | None, config: Config, my_team: Team | None = None
+) -> tuple[str, object, str]:
     """Resolve a view token to (kind, value, label).
 
     Tokens: "" -> all; "team:<name>:authored" / "team:<name>:review" ->
@@ -143,6 +145,15 @@ def _parse_view(token: str | None, config: Config) -> tuple[str, object, str]:
     can't appear in GitLab usernames, so they're a safe team delimiter.
     """
     if not token:
+        return "all", None, "All open MRs"
+    if token.startswith("myteam:"):
+        # the signed-in manager's team, or one below them: myteam:<mode>[:<manager>]
+        # (resolved from the org chart by the caller, see my_team.py)
+        mode = token.split(":", 2)[1]
+        if my_team is not None and mode in ("authored", "review"):
+            label = f"Opened by {my_team.name}" if mode == "authored" else \
+                f"Review requested from {my_team.name}"
+            return f"team_{mode}", my_team, label
         return "all", None, "All open MRs"
     if token.startswith("team:"):
         parts = token.split(":")
@@ -170,6 +181,7 @@ def build_dashboard(
     config: Config,
     now: datetime | None = None,
     view: str | None = None,
+    my_team: Team | None = None,
 ) -> dict:
     """Assemble the board, optionally filtered by a view token (a reviewer's
     personal view, or a team's authored / review-requested filter)."""
@@ -231,7 +243,7 @@ def build_dashboard(
         )
 
     people = _people_index(all_rows)
-    kind, value, label = _parse_view(view, config)
+    kind, value, label = _parse_view(view, config, my_team)
 
     heading = "Review obligations (most overdue first)"
     if kind == "reviewer":
