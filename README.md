@@ -14,6 +14,58 @@ command.
 
 ---
 
+## Accounts and Settings (running radar on a server)
+
+On your own machine radar needs no sign-in. On a shared server, turn accounts on:
+
+```yaml
+auth:
+  mode: password            # none (default) | password
+  session_days: 14
+  trusted_proxies: [127.0.0.1]   # the reverse proxy in front of radar
+```
+
+Create the first admin on the server with `radar users add <name> --admin --password`; after
+that, admins add people on the **Users** page (each gets a temporary password, changed at first
+sign-in) and can give each person their GitLab username, so the board opens on their own view.
+Two roles: **members** see the board and run skills; **admins** also manage Users and Settings.
+`radar users list|add|reset|set-password|disable|enable|admin|member` covers the same from the
+command line.
+
+**Single sign-on.** `mode: oidc` signs people in with the company's Auth0 (or any OpenID Connect provider)
+instead: the authorization code flow with PKCE, the ID token checked against the tenant's keys.
+A first sign-in makes a member account from the verified e-mail; addresses under
+`auth.oidc.admins` become admins; `allowed_domains` keeps out anyone else. Register radar in
+Auth0 as a Regular Web Application (callback `https://<host>/oauth2/callback`, logout URL
+`https://<host>/login`) and put its secret in `RADAR_OIDC_CLIENT_SECRET`. radar passwords keep
+working beside it (`password_login: false` turns them off).
+
+**Settings** (⚙ in the top bar; admins only when accounts are on) edits every block of
+`config.yaml` with a form per block, plus the whole file as YAML. A save is validated exactly as
+`radar validate` would, keeps the file's comments, leaves `config.yaml.bak`, and is recorded
+with its diff under History. radar reads the file at start: **Restart radar to apply** re-starts
+`radar serve` in place once no skill is running. See [docs/DEPLOY.md](docs/DEPLOY.md) for the
+server setup.
+
+---
+
+## Release tracking
+
+The **🚀 Releases** page draws each release as a timeline — kick off, feature freeze, code
+freeze, internal release, release — with every manager as a ring hanging from Today (the
+release is one calendar for everybody). A ring's arc is how much of their people's tickets are
+delivered; its colour runs from green to red as the freezes approach with tickets still to do or
+in progress. Each epic is a bead on its developer's ring: green once its PRD is signed off (the epic has moved past Product & Engineering Alignment), amber while the PRD is uploaded to the epic but not signed off, a red outline when there is no PRD yet. Click a ring to fan out the manager's people, and a person (or a QA owner) for
+their tickets by stage — to do, in progress, with QA, done — with the merge requests that
+name them.
+
+It runs by itself once `releases.project` is set: releases are the unreleased Jira versions
+named like `2027.1.0` (a new one appears on the next read), milestones come from the Phases on
+each Jira release page, tickets are those whose fixVersion or External Release names the
+release, QA owners are the tickets' QA Assignee, and who reports to whom comes from EKB's org
+chart over MCP (`releases.ekb_url` + `EKB_MCP_TOKEN`). Settings → Releases can pin a release,
+override a date, or move a person to another manager.
+
 ## What it tracks
 
 The unit of tracking is a **review obligation**: `(project, mr_iid, reviewer,
@@ -311,8 +363,9 @@ open MRs, compliance from resolved obligations); waived obligations are excluded
 
 The **VIEW** bar filters the board. The chosen filter is remembered in a
 `radar_view` cookie, so the board returns to it on your next visit and across
-the 60s auto-refresh; **All MRs** clears it. There is **no login** — the board
-holds no private data, so the cookie stores a display preference, not identity.
+the 60s auto-refresh; **All MRs** clears it. Without accounts (`auth.mode: none`)
+the cookie stores a display preference, not identity; signed in, the board
+starts on your own view (or your team's, below) until you pick another.
 
 - **Personal** — click any reviewer (a name chip on the board, an author name,
   or a pill) to see two lists (`/?view=<username>`):
@@ -331,6 +384,23 @@ holds no private data, so the cookie stores a display preference, not identity.
     - name: backend
       members: [dan, maya, ophira]
   ```
+
+  These are the hand-kept fallback; with EKB's org chart, managers need none.
+- **My team** (from EKB's org chart, nothing to configure) — when the person
+  signed in has direct reports on the chart, they get **My team · authored /
+  to review** pills, and the board starts there when their reports have open
+  MRs. A **Team:** line under the pills walks the hierarchy: the managers
+  reporting to you are one click away, then theirs, and so on
+  (`/?view=myteam:<authored|review>[:<manager e-mail>]`); only teams below you
+  open. It needs:
+  - `releases.ekb_url` and `EKB_MCP_TOKEN` (the chart is read with the release
+    tracking, every `releases.org_refresh_hours`);
+  - a **company e-mail** on each account — set by single sign-on, or by an
+    admin on the Users page (members cannot set it, so nobody can claim to be
+    someone else's manager);
+  - GitLab usernames come from the chart when EKB knows them, else from a
+    guess radar has seen on a merge request; people with neither are listed
+    on the pill's tooltip as "no GitLab account found".
 
 ### Launch an AI code review from the board
 

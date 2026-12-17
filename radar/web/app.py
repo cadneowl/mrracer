@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import markdown as md
@@ -32,6 +33,7 @@ from ..coach import build_coach
 from ..commands import (
     MODEL_KEY,
     SNAPSHOT_KEYS,
+    STARTED_BY_KEY,
     CommandJob,
     RunStats,
     job_health,
@@ -48,7 +50,9 @@ from ..context import (
 from ..db import Database
 from ..jenkins import JenkinsMonitor, analysable_build, strip_view
 from ..jira import extract_keys
+from ..my_team import VIEW_PREFIX, MyTeam, known_gitlab_users, own_gitlab, resolve
 from ..pipeline import PipelineRunner, build_runners
+from ..releases import ReleaseMonitor
 from ..service import build_dashboard, build_threads
 
 _BASE = Path(__file__).parent
@@ -70,6 +74,11 @@ def _asset_version(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
 
 COOKIE_NAME = "radar_view"
+# The view cookie's value for an explicit "All open MRs", where a signed-in
+# user's own view would otherwise be the default (see `_remembered_view`).
+ALL_VIEW = "~all"
+# a manager's default board: MRs their team opened (team found on EKB's org chart)
+MY_TEAM_VIEW = "myteam:authored"
 # The model picked for the next run (see `models:` in the config). A cookie like
 # the view filter: it is this browser's choice, and it should survive a reload.
 MODEL_COOKIE = "radar_model"
@@ -1005,6 +1014,8 @@ def create_app(
     db_path: str,
     poll_now: Callable[[], object] | None = None,
     jenkins: JenkinsMonitor | None = None,
+    releases: ReleaseMonitor | None = None,
+    oidc_provider: object | None = None,
 ) -> FastAPI:
     """Build the dashboard app.
 
@@ -1020,9 +1031,20 @@ def create_app(
     """
     app = FastAPI(title="radar", docs_url=None, redoc_url=None)
     app.mount("/static", StaticFiles(directory=str(_BASE / "static")), name="static")
+    # Sign-in, CSRF, Users and Settings go first: their routes must be matched
+    # before the skill routes' catch-alls (/{kind}/{project_id}/{mr_iid}).
+    from . import accounts, release_routes, settings_routes
+
+    accounts.install(app, config, db_path, templates, oidc_provider)
+    settings_routes.install(app, config, db_path, templates, lambda: _busy())
+    release_routes.install(app, config, db_path, templates, releases)
+    templates.env.globals["releases_enabled"] = config.releases.enabled
+    templates.env.globals["releases_js_version"] = _asset_version(_BASE / "static" / "releases.js")
     # Read once at startup: the file cannot change under a running server
     # without a restart bringing the new code that goes with it.
     templates.env.globals["css_version"] = _asset_version(_BASE / "static" / "radar.css")
+    templates.env.globals["settings_js_version"] = _asset_version(_BASE / "static" / "settings.js")
+    templates.env.globals["users_js_version"] = _asset_version(_BASE / "static" / "users.js")
     skills_by_name = {s.name: s for s in config.skills}
     runners = build_runners(config.skills)
     # Every run is recorded when it ends — each skill, each pipeline and each
@@ -1056,12 +1078,111 @@ def create_app(
         return picked if picked in model_ids else ""
 
     def _with_model(request: Request, ctx: dict) -> dict:
+        """The run's context with what this browser adds: the model picked on
+        the board, and the account that pressed the button."""
         picked = _chosen_model(request)
-        return {**ctx, MODEL_KEY: picked} if picked else ctx
+        if picked:
+            ctx = {**ctx, MODEL_KEY: picked}
+        account = getattr(request.state, "account", None)
+        if account:
+            ctx = {**ctx, STARTED_BY_KEY: account["name"]}
+        return ctx
+
+    known_cache: dict[str, Any] = {"at": 0.0, "users": set()}
+
+    def _known_gitlab() -> set[str]:
+        # every username seen on GitLab; re-read every few minutes, not per page
+        if time.monotonic() - known_cache["at"] > 300:
+            with Database(db_path) as db:
+                known_cache["users"] = known_gitlab_users(db)
+            known_cache["at"] = time.monotonic()
+        return known_cache["users"]
+
+    def _who(request: Request | None, under: str = "") -> tuple[MyTeam | None, str]:
+        """The signed-in person's team — their direct reports on EKB's org chart,
+        or with ``under`` those of a manager below them — and their own GitLab
+        username: found, not configured."""
+        account = getattr(request.state, "account", None) if request is not None else None
+        if not account:
+            return None, ""
+        memo = getattr(request.state, "who_memo", None)  # once per request and team
+        if memo is None:
+            memo = request.state.who_memo = {}
+        if under in memo:
+            return memo[under]
+        memo[under] = _resolve_who(account, under)
+        return memo[under]
+
+    def _resolve_who(account: dict, under: str) -> tuple[MyTeam | None, str]:
+        org = releases.org_directory if releases is not None else None
+        people = org.people() if org is not None else []
+        known = _known_gitlab()
+        return (resolve(people, account, known, org.as_of if org else "", under=under),
+                own_gitlab(people, account, known))
+
+    def _has_open_mrs(usernames: tuple[str, ...]) -> bool:
+        if not usernames:
+            return False
+        with Database(db_path) as db:
+            marks = ",".join("?" * len(usernames))
+            return db.conn.execute(
+                f"SELECT 1 FROM mr_snapshots WHERE state = 'opened' AND author IN ({marks}) "
+                "LIMIT 1", usernames).fetchone() is not None
+
+    def _team_missing(request: Request | None, under: str) -> str:
+        """Why a "my team" view could not be shown, in words the viewer can act on."""
+        account = getattr(request.state, "account", None) if request is not None else None
+        org = releases.org_directory if releases is not None else None
+        if org is None:
+            return ("Teams come from EKB's org chart, which this radar does not read "
+                    "(set releases.ekb_url and EKB_MCP_TOKEN). Showing all MRs.")
+        if not org.people():
+            return "EKB's org chart has not been read yet" + (
+                f" ({org.error})" if org.error else "") + ". Showing all MRs."
+        if not account or not account.get("email"):
+            return ("Your account has no company e-mail, which is how radar finds you on "
+                    "the org chart: ask an admin to add it. Showing all MRs.")
+        if under:
+            return "That team is not below you on the org chart. Showing all MRs."
+        return "Nobody reports to you on EKB's org chart. Showing all MRs."
+
+    def _remembered_view(request: Request) -> str | None:
+        """The board's filter when the URL names none: this browser's last
+        choice, else — signed in — the manager's team, else their own view."""
+        cookie = request.cookies.get(COOKIE_NAME) or None
+        if cookie == ALL_VIEW:
+            return None
+        if cookie:
+            return cookie
+        team, mine = _who(request)
+        if team is not None and _has_open_mrs(team.usernames):
+            return MY_TEAM_VIEW
+        # a director's direct reports are managers who seldom open MRs: an empty
+        # "your team" is no place to land, so start on their own view (or all)
+        return mine or None
 
     def context(view: str | None, request: Request | None = None) -> dict:
+        parts = (view or "").split(":", 2)
+        is_team = parts[0] + ":" == VIEW_PREFIX and len(parts) >= 2
+        under = parts[2] if is_team and len(parts) == 3 else ""
+        mode = parts[1] if is_team and parts[1] in ("authored", "review") else "authored"
+        own, mine = _who(request)
+        team = _who(request, under)[0] if under else own
         with Database(db_path) as db:
-            data = build_dashboard(db, config, view=view)
+            data = build_dashboard(db, config, view=view,
+                                   my_team=team.as_team() if team else None)
+        data["my_team"] = None if own is None else {
+            "size": len(own.members), "unmatched": list(own.unmatched), "manager": own.manager,
+            # the team on screen: the viewer's own, or one below them
+            "viewing": None if team is None else {
+                "manager": team.manager, "label": team.label, "mine": team.mine,
+                "path": list(team.path), "subs": list(team.subs), "mode": mode,
+                "size": len(team.members), "unmatched": list(team.unmatched),
+            },
+        }
+        data["me_gitlab"] = mine
+        data["team_notice"] = (_team_missing(request, under)
+                               if is_team and team is None else "")
         data["models"] = [{"id": m.id, "label": m.label} for m in config.models]
         data["chosen_model"] = _chosen_model(request) if request is not None else ""
         data["poll_interval_minutes"] = config.gitlab.poll_interval_minutes
@@ -1380,15 +1501,18 @@ def create_app(
     def index(request: Request, view: str | None = None):
         # `view` present -> explicit choice (empty string clears the filter);
         # absent -> fall back to the remembered cookie.
-        cookie = request.cookies.get(COOKIE_NAME) or None
-        token = (view or None) if view is not None else cookie
+        token = (view or None) if view is not None else _remembered_view(request)
 
         resp = templates.TemplateResponse(
             request, "dashboard.html", context(token, request) | {"ci": _ci_view()}
         )
         if view is not None:
+            account = getattr(request.state, "account", None)
             if token:
                 resp.set_cookie(COOKIE_NAME, token, max_age=COOKIE_MAX_AGE, samesite="lax")
+            elif account:
+                # "All" has to be remembered as such: no cookie means "mine"
+                resp.set_cookie(COOKIE_NAME, ALL_VIEW, max_age=COOKIE_MAX_AGE, samesite="lax")
             else:
                 resp.delete_cookie(COOKIE_NAME)
         return resp
@@ -1408,8 +1532,8 @@ def create_app(
     @app.get("/partials/board", response_class=HTMLResponse)
     def board(request: Request):
         # Auto-refresh preserves the remembered filter via the cookie.
-        token = request.cookies.get(COOKIE_NAME) or None
-        return templates.TemplateResponse(request, "_board.html", context(token))
+        token = _remembered_view(request)
+        return templates.TemplateResponse(request, "_board.html", context(token, request))
 
     @app.get("/partials/ci", response_class=HTMLResponse)
     def ci(request: Request):
@@ -2199,5 +2323,15 @@ def create_app(
     @app.get("/healthz")
     def healthz():
         return {"status": "ok"}
+
+    def _busy() -> list[str]:
+        """What is running now, for the Settings page's Restart."""
+        out = []
+        for name, runner in runners.items():
+            with runner._lock:
+                jobs = list(runner._jobs.values())
+            out += [f"{name} {job.subject}".strip() for job in jobs
+                    if job.status == "running" and not job.parent_id]
+        return out
 
     return app

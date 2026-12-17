@@ -186,6 +186,7 @@ def run_row(job: CommandJob, runner) -> dict:
         "findings": json.dumps(found),
         "metrics": json.dumps(measured),
         "stats": stats_to_json(stats),
+        "started_by": job.started_by,
     }
 
 

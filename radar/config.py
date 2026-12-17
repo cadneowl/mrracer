@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -51,6 +52,11 @@ SECRET_ENV_NAMES = frozenset(
         "JIRA_API_TOKEN",
         "JENKINS_USER",
         "JENKINS_TOKEN",
+        "EKB_MCP_TOKEN",
+        "RADAR_OIDC_CLIENT_SECRET",
+        "OAUTH2_PROXY_CLIENT_SECRET",
+        "OAUTH2_PROXY_COOKIE_SECRET",
+        "RADAR_SERVICE_TOKENS",
     }
 )
 
@@ -392,6 +398,143 @@ class Team:
         return frozenset(self.members)
 
 
+AUTH_MODES = ("none", "password", "oidc")
+
+
+# The stages a release ticket moves through. TODO and DEV are the developer's;
+# a ticket in VERIFY has moved to its QA owner; DONE is delivered.
+RELEASE_STAGES = ("todo", "dev", "verify", "done")
+RELEASE_MILESTONES = (
+    ("kick_off", "Kick off", "KO"),
+    ("feature_freeze", "Feature freeze", "FF"),
+    ("code_freeze", "Code freeze", "CF"),
+    ("internal_release", "Internal release", "IR"),
+    ("release", "Release", "R"),
+)
+# HUB's workflow, grouped. A status not listed falls back on Jira's own status
+# category (To Do / In Progress / Done), so a new status lands somewhere sane.
+DEFAULT_RELEASE_STAGES: dict[str, tuple[str, ...]] = {
+    "todo": ("To Do", "Open", "Ready for Development", "Reopened", "Parking Lot",
+             "Requirements Gathering", "Product & Engineering Alignment", "Backlog"),
+    "dev": ("In Progress", "In Development", "Code Review", "Development Done"),
+    "verify": ("Needs Verification", "Requires Verification", "In QA", "E2E Acceptance"),
+    "done": ("Done", "Closed", "Ready for Release", "Resolved", "Released"),
+}
+
+
+@dataclass(frozen=True)
+class ReleaseVersion:
+    """One tracked release: a Jira version by name. Its milestone dates are read
+    from the Phases on the Jira release page; a date given here overrides that."""
+
+    name: str
+    kick_off: date | None = None
+    feature_freeze: date | None = None
+    code_freeze: date | None = None
+    internal_release: date | None = None
+    release: date | None = None
+
+
+@dataclass(frozen=True)
+class ReleaseManager:
+    """A manager and the people (Jira display names) whose tickets are theirs."""
+
+    name: str
+    members: tuple[str, ...] = ()
+
+
+DEFAULT_VERSION_PATTERN = r"^\d{4}\.\d+\.\d+$"
+# An epic's PRD is a file uploaded to it (HUB-49051-requirements-working.pdf).
+DEFAULT_PRD_PATTERN = r"(?i)(^|[^a-z])(prd|requirements?)([^a-z]|$)"
+# The epic workflow is the sign-off: past Product & Engineering Alignment, the
+# PRD is agreed. These statuses (and anything in progress or later) count.
+DEFAULT_PRD_SIGNED = ("Ready for Development",)
+
+
+@dataclass(frozen=True)
+class ReleasesConfig:
+    """The release-tracking page. On once a Jira project is named.
+
+    Releases are found in Jira by themselves: every unreleased version whose
+    name matches ``version_pattern``, nearest first, up to ``max_releases``.
+    ``versions`` only pins one (or overrides its dates). Managers come from
+    EKB's org chart (``ekb_url`` + EKB_MCP_TOKEN); ``managers`` overrides it.
+    """
+
+    project: str = ""
+    poll_interval_minutes: int = 15
+    external_release_field: str = "customfield_10116"
+    qa_field: str = "customfield_10072"
+    team_field: str = "customfield_10001"
+    # Who works on a ticket when its assignee is not an engineer on the org
+    # chart (an epic assigned to an executive or a product manager): the
+    # Owner, then the Engineering Contact.
+    owner_field: str = "customfield_10157"
+    engineering_contact_field: str = "customfield_10183"
+    versions: tuple[ReleaseVersion, ...] = ()
+    managers: tuple[ReleaseManager, ...] = ()
+    stages: dict[str, tuple[str, ...]] = field(
+        default_factory=lambda: dict(DEFAULT_RELEASE_STAGES)
+    )
+    auto: bool = True
+    version_pattern: str = DEFAULT_VERSION_PATTERN
+    max_releases: int = 4
+    prd_pattern: str = DEFAULT_PRD_PATTERN
+    prd_signed_statuses: tuple[str, ...] = DEFAULT_PRD_SIGNED
+    ekb_url: str = ""
+    ekb_ca_file: str = ""
+    ekb_verify_ssl: bool = True
+    org_refresh_hours: int = 6
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.project and (self.auto or self.versions))
+
+
+@dataclass(frozen=True)
+class OidcConfig:
+    """Sign-in through an OpenID Connect provider — the company's Auth0 tenant.
+
+    radar is a "Regular Web Application" there: the authorization code flow
+    with PKCE, the ID token checked against the tenant's keys. The client
+    secret is never in this file: RADAR_OIDC_CLIENT_SECRET in the environment.
+    """
+
+    issuer: str = ""                      # e.g. https://your-tenant.auth0.com/
+    client_id: str = ""
+    label: str = "single sign-on"          # the button: "Sign in with ..."
+    audience: str = ""                    # an API to ask a token for (rarely needed)
+    redirect_uri: str = ""                # default: https://<this host>/oauth2/callback
+    allowed_domains: tuple[str, ...] = ()  # e-mail domains let in; empty: any verified
+    admins: tuple[str, ...] = ()          # e-mails made admins when they sign in
+    auto_create: bool = True              # a first sign-in makes a member account
+    password_login: bool = True           # radar's own passwords still work too
+
+
+@dataclass(frozen=True)
+class AuthConfig:
+    """Who may open the board.
+
+    ``none`` is one person on their own machine: no sign-in, as radar always
+    was. ``password`` is a shared server: radar's own accounts, added by an
+    admin (``radar users add``, then the Users page), and every page and every
+    button needs a signed-in user. Settings and Users are for admins only.
+    """
+
+    mode: str = "none"
+    session_days: int = 14
+    # Addresses of the reverse proxy in front of radar (Caddy). Their
+    # X-Forwarded-For and X-Forwarded-Proto are believed: the user's own
+    # address (for sign-in limits) and https (for secure cookies).
+    trusted_proxies: tuple[str, ...] = ()
+
+    oidc: OidcConfig = field(default_factory=OidcConfig)
+
+    @property
+    def accounts(self) -> bool:
+        return self.mode in ("password", "oidc")
+
+
 @dataclass(frozen=True)
 class Config:
     gitlab: GitLabSettings
@@ -414,6 +557,13 @@ class Config:
     # The default gateway every skill inherits (see Gateway). None: each skill's
     # model calls go wherever its own settings — or its checkout's — say.
     gateway: Gateway | None = None
+    # Sign-in. Absent: none, a board on one person's machine.
+    auth: AuthConfig = field(default_factory=AuthConfig)
+    # Release tracking. Absent: no Releases page.
+    releases: ReleasesConfig = field(default_factory=ReleasesConfig)
+    # The file this was read from, for the Settings page to edit and to read
+    # again. None for a Config built in code.
+    path: Path | None = None
 
     def team_by_name(self, name: str) -> Team | None:
         for team in self.teams:
@@ -616,6 +766,12 @@ _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 # that use them, which is the only moment anybody remembers this list exists.
 _RESERVED_NAMES = frozenset({
     "status", "stream", "close", "stored", "health", "stop", "retry", "stats", "extend",
+    # Top-level pages of a server with accounts (see web/accounts.py). A skill
+    # of one of these names would put its routes under the sign-in or Settings
+    # pages, which are matched first, so its button would never reach it.
+    "login", "logout", "account", "admin", "settings", "users",
+    # The release-tracking page (web/release_routes.py).
+    "releases",
 })
 
 # Defaults carried by two well-known names. They are *not* skills in their own
@@ -1498,6 +1654,192 @@ def _parse_teams(raw: object) -> tuple[Team, ...]:
     return tuple(teams)
 
 
+_RELEASES_KEYS = frozenset({
+    "project", "poll_interval_minutes", "external_release_field", "qa_field",
+    "team_field", "owner_field", "engineering_contact_field", "versions", "managers",
+    "stages", "auto", "version_pattern",
+    "max_releases", "ekb_url", "ekb_ca_file", "ekb_verify_ssl", "org_refresh_hours",
+    "prd_pattern", "prd_signed_statuses",
+})
+_FIELD_ID = re.compile(r"^customfield_\d+$")
+
+
+def _release_date(value: object, ctx: str) -> date | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value).strip())
+    except ValueError:
+        raise ConfigError(f"{ctx}: expected a date like 2027-01-21, got {value!r}") from None
+
+
+def _parse_releases(raw: object, base_dir: Path | None = None) -> ReleasesConfig:
+    """``releases:`` — which Jira versions the Releases page tracks, their
+    milestone dates, the managers and their people, and the stage mapping."""
+    if raw is None:
+        return ReleasesConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("releases: expected a mapping")
+    unknown = sorted(set(raw) - _RELEASES_KEYS)
+    if unknown:
+        raise ConfigError(f"releases: unknown key(s) {', '.join(unknown)}")
+    project = str(raw.get("project") or "").strip().upper()
+    try:
+        interval = int(raw.get("poll_interval_minutes", 15))
+    except (TypeError, ValueError):
+        raise ConfigError("releases.poll_interval_minutes: expected an integer") from None
+    if interval < 5:
+        raise ConfigError("releases.poll_interval_minutes: at least 5 (Jira is not a feed)")
+    fields: dict[str, str] = {}
+    for key, default in (("external_release_field", "customfield_10116"),
+                         ("qa_field", "customfield_10072"),
+                         ("team_field", "customfield_10001"),
+                         ("owner_field", "customfield_10157"),
+                         ("engineering_contact_field", "customfield_10183")):
+        value = str(raw.get(key) or default).strip()
+        if not _FIELD_ID.match(value):
+            raise ConfigError(f"releases.{key}: expected a Jira field id like customfield_10116")
+        fields[key] = value
+
+    versions_raw = raw.get("versions") or []
+    if not isinstance(versions_raw, list):
+        raise ConfigError("releases.versions: expected a list of {name, feature_freeze, ...}")
+    versions: list[ReleaseVersion] = []
+    seen: set[str] = set()
+    for i, entry in enumerate(versions_raw):
+        ctx = f"releases.versions[{i}]"
+        if isinstance(entry, (str, int, float)) and not isinstance(entry, bool):
+            entry = {"name": entry}
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{ctx}: expected a version name or a mapping")
+        extra = sorted(set(entry) - {"name", *(k for k, _, _ in RELEASE_MILESTONES)})
+        if extra:
+            raise ConfigError(f"{ctx}: unknown key(s) {', '.join(extra)}")
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise ConfigError(f"{ctx}: missing 'name' (the Jira version, e.g. 2027.1.0)")
+        if name in seen:
+            raise ConfigError(f"{ctx}: {name!r} is listed twice")
+        seen.add(name)
+        dates = {k: _release_date(entry.get(k), f"{ctx}.{k}") for k, _, _ in RELEASE_MILESTONES}
+        given = [(k, d) for k, d in dates.items() if d is not None]
+        for (k1, d1), (k2, d2) in zip(given, given[1:], strict=False):
+            if d2 < d1:
+                raise ConfigError(f"{ctx}: {k2} ({d2}) is before {k1} ({d1})")
+        versions.append(ReleaseVersion(name=name, **dates))
+
+    managers_raw = raw.get("managers") or []
+    if not isinstance(managers_raw, list):
+        raise ConfigError("releases.managers: expected a list of {name, members}")
+    managers: list[ReleaseManager] = []
+    owner: dict[str, str] = {}
+    for i, entry in enumerate(managers_raw):
+        ctx = f"releases.managers[{i}]"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{ctx}: expected a mapping with 'name' and 'members'")
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise ConfigError(f"{ctx}: missing 'name'")
+        members_raw = entry.get("members") or []
+        if not isinstance(members_raw, list):
+            raise ConfigError(f"{ctx}.members: expected a list of Jira display names")
+        members = tuple(dict.fromkeys(str(m).strip() for m in members_raw if str(m).strip()))
+        for m in members:
+            if m.casefold() in owner and owner[m.casefold()] != name:
+                raise ConfigError(
+                    f"{ctx}: {m!r} is already under {owner[m.casefold()]!r} — "
+                    "a person has one manager"
+                )
+            owner[m.casefold()] = name
+        if any(mg.name == name for mg in managers):
+            raise ConfigError(f"{ctx}: manager {name!r} is listed twice")
+        managers.append(ReleaseManager(name=name, members=members))
+
+    stages_raw = raw.get("stages")
+    stages = dict(DEFAULT_RELEASE_STAGES)
+    if stages_raw is not None:
+        if not isinstance(stages_raw, dict):
+            raise ConfigError("releases.stages: expected a mapping of stage -> list of statuses")
+        bad = sorted(set(stages_raw) - set(RELEASE_STAGES))
+        if bad:
+            raise ConfigError(
+                f"releases.stages: unknown stage(s) {', '.join(bad)} — "
+                f"use {', '.join(RELEASE_STAGES)}"
+            )
+        where: dict[str, str] = {}
+        for stage, statuses in stages_raw.items():
+            if not isinstance(statuses, list):
+                raise ConfigError(f"releases.stages.{stage}: expected a list of Jira statuses")
+            stages[stage] = tuple(str(x).strip() for x in statuses if str(x).strip())
+        # A status moved into a stage the config names leaves the default it
+        # came from: moving "Code Review" to verify needs no second edit.
+        named = {st.casefold() for stage in stages_raw for st in stages[stage]}
+        for stage in RELEASE_STAGES:
+            if stage not in stages_raw:
+                stages[stage] = tuple(st for st in stages[stage] if st.casefold() not in named)
+        for stage in RELEASE_STAGES:
+            for st in stages[stage]:
+                if st.casefold() in where and where[st.casefold()] != stage:
+                    raise ConfigError(
+                        f"releases.stages: {st!r} is in both {where[st.casefold()]} and {stage}"
+                    )
+                where[st.casefold()] = stage
+
+    auto = raw.get("auto", True)
+    if not isinstance(auto, bool):
+        raise ConfigError("releases.auto: expected true or false")
+    pattern = str(raw.get("version_pattern") or DEFAULT_VERSION_PATTERN)
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ConfigError(f"releases.version_pattern: not a regular expression ({exc})") from None
+    try:
+        max_releases = int(raw.get("max_releases", 4))
+        org_hours = int(raw.get("org_refresh_hours", 6))
+    except (TypeError, ValueError):
+        raise ConfigError("releases.max_releases / org_refresh_hours: expected integers") from None
+    if not 1 <= max_releases <= 12:
+        raise ConfigError("releases.max_releases: between 1 and 12")
+    if not 1 <= org_hours <= 168:
+        raise ConfigError("releases.org_refresh_hours: between 1 and 168")
+    prd_pattern = str(raw.get("prd_pattern") or DEFAULT_PRD_PATTERN)
+    try:
+        re.compile(prd_pattern)
+    except re.error as exc:
+        raise ConfigError(f"releases.prd_pattern: not a regular expression ({exc})") from None
+    signed_raw = raw.get("prd_signed_statuses", list(DEFAULT_PRD_SIGNED))
+    if isinstance(signed_raw, str):
+        signed_raw = [signed_raw]
+    if not isinstance(signed_raw, list) or not all(isinstance(x, str) for x in signed_raw):
+        raise ConfigError("releases.prd_signed_statuses: expected a list of Jira statuses")
+    prd_signed = tuple(x.strip() for x in signed_raw if x.strip())
+    ekb_url = str(raw.get("ekb_url") or "").strip()
+    if ekb_url:
+        ekb_url = _http_url(ekb_url, "releases.ekb_url")
+    ca_raw = str(raw.get("ekb_ca_file") or "").strip()
+    ca_file = ""
+    if ca_raw:
+        ca_path = Path(ca_raw).expanduser()
+        if not ca_path.is_absolute() and base_dir is not None:
+            ca_path = base_dir / ca_path
+        if not ca_path.is_file():
+            raise ConfigError(f"releases.ekb_ca_file does not exist: {ca_raw}")
+        ca_file = str(ca_path)
+    verify = raw.get("ekb_verify_ssl", True)
+    if not isinstance(verify, bool):
+        raise ConfigError("releases.ekb_verify_ssl: expected true or false")
+
+    return ReleasesConfig(
+        project=project, poll_interval_minutes=interval, versions=tuple(versions),
+        managers=tuple(managers), stages=stages, auto=auto, version_pattern=pattern,
+        max_releases=max_releases, ekb_url=ekb_url, ekb_ca_file=ca_file, ekb_verify_ssl=verify,
+        org_refresh_hours=org_hours, prd_pattern=prd_pattern, prd_signed_statuses=prd_signed,
+        **fields,
+    )
+
+
 def _parse_models(raw: object) -> tuple[ModelChoice, ...]:
     """``models:`` — a list of model ids, or of ``{id, label}`` mappings."""
     if raw is None:
@@ -1525,6 +1867,90 @@ def _parse_models(raw: object) -> tuple[ModelChoice, ...]:
         # same on every entry and the picker is narrow.
         out.append(ModelChoice(id=model_id, label=label or model_id.rsplit("/", 1)[-1]))
     return tuple(out)
+
+
+_AUTH_KEYS = frozenset({"mode", "session_days", "trusted_proxies", "oidc"})
+_OIDC_KEYS = frozenset({
+    "issuer", "client_id", "label", "audience", "redirect_uri", "allowed_domains", "admins",
+    "auto_create", "password_login",
+})
+
+
+def _parse_oidc(raw: object, mode: str) -> OidcConfig:
+    if raw is None:
+        if mode == "oidc":
+            raise ConfigError("auth.mode oidc needs auth.oidc: issuer and client_id")
+        return OidcConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("auth.oidc: expected a mapping")
+    _reject_unknown(raw, _OIDC_KEYS, "auth.oidc")
+    issuer = str(raw.get("issuer") or "").strip()
+    client_id = str(raw.get("client_id") or "").strip()
+    if mode == "oidc" and not (issuer and client_id):
+        raise ConfigError("auth.oidc: issuer and client_id are both needed")
+    if issuer:
+        issuer = _http_url(issuer, "auth.oidc.issuer")
+        if not issuer.startswith("https://"):
+            raise ConfigError("auth.oidc.issuer: must be https")
+        issuer = issuer.rstrip("/") + "/"
+    redirect = str(raw.get("redirect_uri") or "").strip()
+    if redirect:
+        redirect = _http_url(redirect, "auth.oidc.redirect_uri")
+
+    def strings(key: str) -> tuple[str, ...]:
+        v = raw.get(key) or []
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list):
+            raise ConfigError(f"auth.oidc.{key}: expected a list")
+        return tuple(str(x).strip().lower().lstrip("@") for x in v if str(x).strip())
+
+    flags = {}
+    for key in ("auto_create", "password_login"):
+        v = raw.get(key, True)
+        if not isinstance(v, bool):
+            raise ConfigError(f"auth.oidc.{key}: expected true or false")
+        flags[key] = v
+    domains = strings("allowed_domains")
+    if flags["auto_create"] and not domains:
+        # new accounts can run skills on this server: never for anyone at all
+        raise ConfigError("auth.oidc.allowed_domains: list your company's domains, or set "
+                          "auto_create: false so only people an admin added can sign in")
+    return OidcConfig(
+        issuer=issuer, client_id=client_id,
+        label=str(raw.get("label") or "single sign-on").strip(),
+        audience=str(raw.get("audience") or "").strip(), redirect_uri=redirect,
+        allowed_domains=domains, admins=strings("admins"), **flags,
+    )
+
+
+def _parse_auth(raw: object) -> AuthConfig:
+    if raw is None:
+        return AuthConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("auth: expected a mapping")
+    _reject_unknown(raw, _AUTH_KEYS, "auth")
+    mode = str(raw.get("mode", "none")).strip()
+    if mode not in AUTH_MODES:
+        raise ConfigError(f"auth.mode: {mode!r} — expected one of {', '.join(AUTH_MODES)}")
+    days = raw.get("session_days", 14)
+    if isinstance(days, bool):
+        raise ConfigError("auth.session_days: expected a number of days")
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        raise ConfigError("auth.session_days: expected a number of days") from None
+    if not 1 <= days <= 365:
+        raise ConfigError("auth.session_days: between 1 and 365")
+    proxies = raw.get("trusted_proxies") or []
+    if not isinstance(proxies, list):
+        raise ConfigError("auth.trusted_proxies: expected a list of addresses")
+    return AuthConfig(
+        mode=mode,
+        session_days=days,
+        trusted_proxies=tuple(str(p).strip() for p in proxies if str(p).strip()),
+        oidc=_parse_oidc(raw.get("oidc"), mode),
+    )
 
 
 def _parse_waive(raw: object) -> WaiveConfig:
@@ -1839,6 +2265,8 @@ def load_config(path: str | Path) -> Config:
     deslopify = _parse_deslopify(raw.get("deslopify"))
     teams = _parse_teams(raw.get("teams"))
     models = _parse_models(raw.get("models"))
+    auth = _parse_auth(raw.get("auth"))
+    releases = _parse_releases(raw.get("releases"), base_dir)
     gamification = raw.get("gamification") or {}
     if not isinstance(gamification, dict):
         raise ConfigError("gamification: expected a mapping")
@@ -1861,6 +2289,9 @@ def load_config(path: str | Path) -> Config:
         deslopify=deslopify,
         models=models,
         gateway=gateway,
+        auth=auth,
+        releases=releases,
+        path=path.resolve(),
     )
 
 

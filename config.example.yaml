@@ -551,3 +551,48 @@ gamification:
     orphan_pickup: 8 # reviewed an MR with no assigned reviewer
     bare_approval: 2 # approval with zero comments — deliberately low
   streak_bonus_per_day: 1
+
+# Sign-in. Absent or `none`: no sign-in, for radar on your own machine. On a shared
+# server use `password`: radar's own accounts (create the first admin with
+# `radar users add <name> --admin --password`), admins manage the rest under Users and
+# change this file under Settings. See docs/DEPLOY.md.
+# auth:
+#   mode: password
+#   session_days: 14
+#   trusted_proxies: [127.0.0.1]   # the reverse proxy in front of radar
+#
+# Or sign in with the company's Auth0 (or any OpenID Connect provider): `mode: oidc`. Register radar
+# in the tenant as a Regular Web Application with the callback
+# https://<radar host>/oauth2/callback and the logout URL https://<radar host>/login;
+# its client secret goes in the environment as RADAR_OIDC_CLIENT_SECRET.
+# auth:
+#   mode: oidc
+#   trusted_proxies: [127.0.0.1]
+#   oidc:
+#     issuer: https://your-tenant.auth0.com/
+#     client_id: <the application's Client ID>
+#     allowed_domains: [example.com]
+#     admins: [you@example.com]      # made admins when they sign in
+#     # auto_create: true              # a first sign-in makes a member account
+#     # password_login: true           # radar passwords stay as a way in
+
+# Release tracking — the 🚀 Releases page: a timeline per release with each
+# manager as a ring on Today, coloured by their people's tickets. Everything is
+# found by itself: the releases (unreleased Jira versions named like 2027.1.0),
+# their milestones (the Phases on each Jira release page), their tickets
+# (fixVersion or External Release), the QA owners (the tickets' QA Assignee) and
+# who reports to whom (EKB's org chart over MCP). Jira login: JIRA_BASE_URL /
+# JIRA_EMAIL / JIRA_API_TOKEN; EKB: EKB_MCP_TOKEN.
+# releases:
+#   project: HUB
+#   ekb_url: https://ekb.example.internal/mcp
+#   ekb_ca_file: ekb-ca.pem            # EKB signs its own certificate
+#   # optional:
+#   # max_releases: 4
+#   # versions: [{name: "2027.1.0", code_freeze: 2027-01-12}]   # pin one / override a date
+#   # managers: [{name: Dana Manager, members: [Ann Developer]}]  # override the org chart
+#   # stages: {verify: [Needs Verification, In QA]}
+#   # an epic's PRD is a file uploaded to it, signed off once the epic moves past
+#   # Product & Engineering Alignment:
+#   # prd_pattern: '(?i)(^|[^a-z])(prd|requirements?)([^a-z]|$)'
+#   # prd_signed_statuses: [Ready for Development]

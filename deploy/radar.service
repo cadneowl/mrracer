@@ -1,0 +1,26 @@
+# systemd *user* service for radar on the server (a shared server). Install:
+#   mkdir -p ~/.config/systemd/user && cp deploy/radar.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now radar
+#   sudo loginctl enable-linger "$USER"     # keep it running with nobody logged in
+# Secrets (GitLab, Jira, Jenkins tokens) live in ~/.config/radar/env, never in config.yaml.
+[Unit]
+Description=radar — review SLA board
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/radar-data
+EnvironmentFile=%h/.config/radar/env
+# Auth0 client secret for this host, shared with the sign-in gateway (optional)
+EnvironmentFile=-%h/.config/sso/oauth2-proxy.env
+# skills run `claude` (installed in ~/.local/bin by claude.ai/install.sh)
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/uv run --project %h/radar --no-sync radar --config %h/radar-config/config.yaml serve --host 127.0.0.1 --port 8078
+# Settings → Restart re-execs radar in place (same PID); this covers crashes.
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:%h/radar-data/logs/radar.log
+StandardError=append:%h/radar-data/logs/radar.log
+
+[Install]
+WantedBy=default.target

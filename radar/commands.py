@@ -72,6 +72,9 @@ PARENT_KEY = "_parent_id"
 # `CommandJob.requested_model`); a pipeline hands its context, and so its
 # model, to every step.
 MODEL_KEY = "_model"
+# The account that started the run, on a server with sign-in (see
+# `CommandJob.started_by`); a pipeline hands it to its steps with the rest.
+STARTED_BY_KEY = "_started_by"
 
 # Env vars never exported to the skill subprocess. The child is an LLM agent fed
 # attacker-influenceable MR content; it must not inherit radar's GitLab PAT or
@@ -928,6 +931,8 @@ class CommandJob:
     # command's own settings choose. Handed to the child as ANTHROPIC_MODEL,
     # which Claude Code ranks above the `model` in its settings.json.
     requested_model: str = ""
+    # Who pressed the button, when radar has accounts; "" when it does not.
+    started_by: str = ""
     status: str = "running"  # running / done / error
     output: str = ""
     error: str = ""
@@ -1186,6 +1191,7 @@ class CommandRunner:
             title=str(ctx.get("title", "")),
             parent_id=str(ctx.get(PARENT_KEY) or ""),
             requested_model=str(ctx.get(MODEL_KEY) or ""),
+            started_by=str(ctx.get(STARTED_BY_KEY) or ""),
             head_sha=str(ctx.get("head_sha") or ""),
             started_at=datetime.now(UTC).isoformat(),
             started_mono=time.monotonic(),

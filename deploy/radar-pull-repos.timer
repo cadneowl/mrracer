@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly update of the repositories radar's skills read
+
+[Timer]
+OnCalendar=*-*-* 03:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

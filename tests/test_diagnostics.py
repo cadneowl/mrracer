@@ -215,7 +215,7 @@ def test_skills_that_read_the_mr_head_or_no_clone_are_not_warned_about(tmp_path,
                  working_dir=f"'{clone}'")
         + _skill("disabled", enabled="false", include_context="true", context="gitlab_diff",
                  working_dir=f"'{clone}'")
-        + _skill("settings", enabled="true", include_context="true", context="gitlab_diff",
+        + _skill("no-git", enabled="true", include_context="true", context="gitlab_diff",
                  working_dir=f"'{folder}'")
         # Optional and unset: the job gets no tree, so there is no wrong one.
         + _skill("unset", enabled="true", include_context="true", context="gitlab_diff",

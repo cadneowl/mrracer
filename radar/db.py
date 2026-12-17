@@ -147,7 +147,10 @@ CREATE TABLE IF NOT EXISTS runs (
     output       TEXT NOT NULL DEFAULT '',
     findings     TEXT NOT NULL DEFAULT '{}',
     metrics      TEXT NOT NULL DEFAULT '{}',
-    stats        TEXT NOT NULL DEFAULT ''
+    stats        TEXT NOT NULL DEFAULT '',
+    -- The account that pressed the button (a server with sign-in); empty on
+    -- a board without accounts, and for runs recorded before there were any.
+    started_by   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_runs_model ON runs (kind, model);
 CREATE INDEX IF NOT EXISTS idx_runs_mr ON runs (project_id, mr_iid);
@@ -177,6 +180,62 @@ CREATE TABLE IF NOT EXISTS mr_threads (
 -- body. The (project_id, mr_iid) prefix serves threads_for()'s lookup too.
 CREATE INDEX IF NOT EXISTS idx_mr_threads_counts
     ON mr_threads (project_id, mr_iid, author, resolvable, resolved);
+
+-- Accounts, for a server (auth.mode: password). Passwords are scrypt hashes;
+-- a session is stored only as the SHA-256 of its cookie, so a copied database
+-- signs nobody in. `gitlab_username` is who this person is on GitLab: their
+-- own view of the board opens by default.
+CREATE TABLE IF NOT EXISTS users (
+    name                 TEXT PRIMARY KEY,
+    display_name         TEXT NOT NULL DEFAULT '',
+    gitlab_username      TEXT NOT NULL DEFAULT '',
+    password_hash        TEXT NOT NULL,
+    is_admin             INTEGER NOT NULL DEFAULT 0,
+    disabled             INTEGER NOT NULL DEFAULT 0,
+    must_change_password INTEGER NOT NULL DEFAULT 1,
+    created_by           TEXT,
+    created_at           TEXT NOT NULL,
+    password_changed_at  TEXT,
+    last_login_at        TEXT,
+    email                TEXT NOT NULL DEFAULT '',
+    sso_subject          TEXT NOT NULL DEFAULT ''
+);
+-- A sign-in through the OIDC provider, between leaving radar and coming back:
+-- single use, minutes long. The PKCE verifier never leaves the server.
+CREATE TABLE IF NOT EXISTS oidc_logins (
+    state        TEXT PRIMARY KEY,
+    nonce        TEXT NOT NULL,
+    verifier     TEXT NOT NULL,
+    next         TEXT NOT NULL DEFAULT '/',
+    created_at   TEXT NOT NULL,
+    address      TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash   TEXT PRIMARY KEY,
+    user         TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    user_agent   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user);
+CREATE TABLE IF NOT EXISTS login_failures (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    name    TEXT NOT NULL,
+    address TEXT NOT NULL,
+    at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_failures ON login_failures (name, address, at);
+
+-- Every change saved from the Settings page and every account change: who,
+-- when, and what. `detail` is JSON (the keys changed, never a password).
+CREATE TABLE IF NOT EXISTS audit (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at     TEXT NOT NULL,
+    user   TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}'
+);
 
 CREATE TABLE IF NOT EXISTS poll_state (
     project_key        TEXT PRIMARY KEY,
@@ -293,6 +352,26 @@ class Database:
                 self.conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN stats TEXT NOT NULL DEFAULT ''"
                 )
+
+        # users gained the identity they sign in with through the OIDC provider
+        user_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}
+        if user_cols and "email" not in user_cols:
+            self.conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+        if user_cols and "sso_subject" not in user_cols:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN sso_subject TEXT NOT NULL DEFAULT ''"
+            )
+
+        # pending sign-ins remember who started them, to cap them per address
+        login_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(oidc_logins)")}
+        if login_cols and "address" not in login_cols:
+            self.conn.execute(
+                "ALTER TABLE oidc_logins ADD COLUMN address TEXT NOT NULL DEFAULT ''"
+            )
+
+        run_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(runs)")}
+        if run_cols and "started_by" not in run_cols:
+            self.conn.execute("ALTER TABLE runs ADD COLUMN started_by TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.conn.close()
@@ -596,7 +675,7 @@ class Database:
         "id", "parent_id", "kind", "label", "source", "project_id", "mr_iid",
         "build_number", "subject", "head_sha", "status", "error", "started_at",
         "ended_at", "model", "gateway", "cli_version", "command", "session_id",
-        "output", "findings", "metrics", "stats",
+        "output", "findings", "metrics", "stats", "started_by",
     )
 
     def save_run(self, row: dict, replace: bool = True) -> None:

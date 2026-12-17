@@ -1,0 +1,13 @@
+# Caddy in front of radar: HTTPS on 8443, radar itself only on 127.0.0.1:8078.
+[Unit]
+Description=Caddy (HTTPS) for radar
+After=network-online.target radar.service
+
+[Service]
+ExecStart=%h/.local/bin/caddy run --config %h/radar-config/Caddyfile --adapter caddyfile
+Restart=on-failure
+StandardOutput=append:%h/radar-data/logs/caddy.log
+StandardError=append:%h/radar-data/logs/caddy.log
+
+[Install]
+WantedBy=default.target
