@@ -323,8 +323,9 @@ SECTIONS: list[dict[str, Any]] = [
             _f("team_field", "Team field", "str", default="customfield_10001"),
             _f("owner_field", "Owner field", "str",
                "When a ticket's assignee is not an engineer on the org chart (an epic "
-               "assigned to an executive or product manager), it goes to its Owner if "
-               "they are one, else to its Engineering Contact.",
+               "assigned to an executive or product manager), it goes to its Owner or "
+               "its Engineering Contact, whichever is an engineer; if both are, the one "
+               "who is not a manager.",
                default="customfield_10157"),
             _f("engineering_contact_field", "Engineering Contact field", "str",
                default="customfield_10183"),

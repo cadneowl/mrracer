@@ -396,6 +396,7 @@ def test_page_and_data_with_a_monitor(tmp_path):
     assert rel["qa"][0]["name"] == "Quinn QA"
     # after an edit in Jira, the page's button reads it again at once
     client_jira.issues.append(issue("HUB-3", "To Do"))
+    mon.REFRESH_COOLDOWN = 0
     again = client.post("/releases/refresh", headers={"origin": "http://testserver"}).json()
     assert again["releases"][0]["overall"]["total"] == 3
 
@@ -904,26 +905,85 @@ def test_owner_and_engineering_contact_are_read_from_jira():
 
 def test_refresh_now_runs_one_pass_for_many_clicks():
     import threading
+    import time
 
     from radar.releases import ReleaseMonitor
-    calls, gate = [], threading.Event()
+    calls, entered, gate = [], threading.Event(), threading.Event()
 
     class Slow:
         def project_versions(self, project):
             calls.append(1)
+            entered.set()
             gate.wait(5)
             return []
 
     mon = ReleaseMonitor(ReleasesConfig(project="P"), Slow())
     first = threading.Thread(target=mon.refresh)
     first.start()
-    while not calls:
-        pass
-    clicks = [threading.Thread(target=mon.refresh_now) for _ in range(3)]
+    assert entered.wait(5)
+    asked = time.monotonic()                  # three clicks while that pass runs
+    clicks = [threading.Thread(target=mon.refresh_now, args=(asked,)) for _ in range(3)]
     for c in clicks:
         c.start()
     gate.set()
     for th in [first, *clicks]:
         th.join(5)
     assert len(calls) == 2   # the pass under way, then one more for all three clicks
-    assert mon.snapshot().checked_at is not None
+    assert mon.refresh_now() and len(calls) == 2   # moments later: that pass will do
+    mon.REFRESH_COOLDOWN = 0
+    assert mon.refresh_now() and len(calls) == 3
+
+
+def test_refresh_gives_up_waiting_on_a_stuck_jira():
+    import threading
+
+    from radar.releases import ReleaseMonitor
+    mon = ReleaseMonitor(ReleasesConfig(project="P"), None)
+    mon.REFRESH_WAIT = 0.05
+    with mon._run_lock:                       # a pass that never ends
+        result = []
+        th = threading.Thread(target=lambda: result.append(mon.refresh_now()))
+        th.start()
+        th.join(2)
+    assert result == [False]
+
+
+def test_refresh_endpoint_needs_tracking_and_jira(tmp_path):
+    client, _, _ = _app(tmp_path, RELEASES_YAML, None)
+    assert client.post("/releases/refresh",
+                       headers={"origin": "http://testserver"}).status_code == 409
+
+
+def test_the_qa_strip_and_config_members_follow_the_same_rule():
+    org = {"kim dev": "Lee Lead", "lee lead": "Vee Pee", "vee pee": ""}
+    roles = {"kim dev": "dev", "lee lead": "manager"}
+    cfg = ReleasesConfig(project="P", managers=(
+        __import__("radar.config", fromlist=["ReleaseManager"]).ReleaseManager(
+            name="Lee Lead", members=("Sam Contractor",)),))
+    verify = Ticket(key="A-1", summary="s", issue_type="Epic", status="Verify", stage="verify",
+                    assignee="Vee Pee", qa_owner="Quinn", team="", since=None, owner="Kim Dev")
+    contractor = _owned_epic("A-2", "Sam Contractor", owner="Kim Dev")
+    view = release_view(cfg, ReleaseVersion(name="1.0.0"),
+                        ReleaseData(name="1.0.0", tickets=(verify, contractor)),
+                        date(2026, 1, 1), org=org, roles=roles)
+    assert view["qa"][0]["tickets"][0]["worker"] == "Kim Dev"
+    lanes = {d["name"]: [t["key"] for t in d["tickets"]]
+             for m in view["managers"] for d in m["devs"]}
+    assert lanes["Sam Contractor"] == ["A-2"]          # the config's list is the override
+
+
+def test_an_executive_in_the_middle_of_the_chart_is_not_the_engineer():
+    from radar.releases import org_roles, worker_of
+    people = [
+        {"name": "Cee Eo", "email": "ceo@x.com", "manager": "", "role": "manager"},
+        {"name": "Vee Pee", "email": "vp@x.com", "manager": "Cee Eo", "role": "manager"},
+        {"name": "Lee Lead", "email": "lee@x.com", "manager": "Vee Pee", "role": "manager"},
+        {"name": "Kim Dev", "email": "kim@x.com", "manager": "Lee Lead", "role": "dev"},
+    ]
+    roles = org_roles(people)
+    assert roles["vee pee"] == "director" and roles["lee lead"] == "manager"
+    org = {p["name"].casefold(): p["manager"] for p in people}
+    mgr = lambda p: org.get(p.casefold(), "")  # noqa: E731
+    epic = _owned_epic("A-1", "Vee Pee", "", "Lee Lead")
+    assert worker_of(epic, mgr, roles) == "Lee Lead"
+    assert worker_of(_owned_epic("A-2", "Vee Pee"), mgr, roles) == "Vee Pee"  # nobody better

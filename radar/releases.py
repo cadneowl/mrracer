@@ -360,7 +360,8 @@ class ReleaseMonitor:
         self._lock = threading.Lock()
         # One pass at a time: the scheduler's and the page's refresh button.
         self._run_lock = threading.Lock()
-        self._started = 0.0  # monotonic time the latest pass began
+        self._started = 0.0   # monotonic time the latest pass began
+        self._finished = float("-inf")  # ... and ended
         self._snap = ReleasesSnapshot()
 
     @property
@@ -371,18 +372,35 @@ class ReleaseMonitor:
         """One pass. Never raises; a version Jira cannot answer keeps what was
         last read for it, marked with the error."""
         with self._run_lock:
-            self._refresh()
+            try:
+                self._refresh()
+            finally:
+                self._finished = time.monotonic()
 
-    def refresh_now(self) -> None:
+    # A click right after a pass gets that pass; a click waits this long at most.
+    REFRESH_COOLDOWN = 10.0
+    REFRESH_WAIT = 120.0
+
+    def refresh_now(self, asked: float | None = None) -> bool:
         """The page's refresh button: a pass that starts after the click. If one
         is under way, wait for it and run another (it may have read Jira before
         the edit being looked for); if a pass began after the click while we
-        waited, that one will do, so many clicks cost one pass."""
-        asked = time.monotonic()
-        with self._run_lock:
-            if self._started > asked:
-                return
-            self._refresh()
+        waited, that one will do, so many clicks cost one pass. A pass that
+        ended moments ago will do too, so repeated clicks cannot hammer Jira.
+        False if Jira was too slow to wait for: the page shows what it has."""
+        asked = time.monotonic() if asked is None else asked
+        if not self._run_lock.acquire(timeout=self.REFRESH_WAIT):
+            return False
+        try:
+            if self._started > asked or 0 <= asked - self._finished < self.REFRESH_COOLDOWN:
+                return True
+            try:
+                self._refresh()
+            finally:
+                self._finished = time.monotonic()
+            return True
+        finally:
+            self._run_lock.release()
 
     def _refresh(self) -> None:
         self._started = time.monotonic()
@@ -550,29 +568,48 @@ def milestone_dates(wanted: ReleaseVersion, data: ReleaseData) -> dict[str, date
 
 
 def org_roles(people) -> dict[str, str]:
-    """casefolded name and email -> the person's role on the org chart."""
+    """casefolded name and email -> the person's role on the org chart.
+
+    EKB calls anyone with reports a "manager", directors and vice presidents
+    included. Here only a manager with a developer or SDET reporting to them
+    stays "manager" (an engineering manager); the rest become "director", who
+    is not taken for the engineer on a ticket."""
+    people = list(people)
+    leads: set[str] = set()
+    for p in people:
+        if p.get("role") in ("dev", "sdet"):
+            leads |= {str(p.get("manager") or "").casefold(),
+                      str(p.get("manager_email") or "").casefold()} - {""}
     out: dict[str, str] = {}
     for p in people:
-        for key in {str(p.get("name") or "").casefold(), str(p.get("email") or "")} - {""}:
-            out[key] = str(p.get("role") or "")
+        name, email = str(p.get("name") or "").casefold(), str(p.get("email") or "")
+        role = str(p.get("role") or "")
+        if role == "manager" and not ({name, email} & leads):
+            role = "director"
+        for key in {name, email} - {""}:
+            out[key] = role
     return out
 
 
 ENGINEERING_ROLES = frozenset({"dev", "sdet", "manager"})
 
 
-def worker_of(t: Ticket, manager_of, roles: dict[str, str]) -> str:
+def worker_of(t: Ticket, manager_of, roles: dict[str, str],
+              listed: frozenset[str] = frozenset()) -> str:
     """Whose ring and lane a ticket goes in.
 
     The assignee, when the org chart has them under an engineering manager. An
     epic is often assigned to an executive or a product manager, though, with
     the engineering people in its Owner and Engineering Contact fields: then
     the first of those who is an engineer on the chart, the engineer before
-    their manager. Without such a person, still the assignee."""
+    their manager. Without such a person, still the assignee. Someone the
+    config's ``managers`` lists (``listed``, casefolded) counts as an engineer
+    whatever the chart says: that list is the override."""
     def engineer(person: str) -> bool:
         if not person or not manager_of(person):
             return False
-        return not roles or roles.get(person.casefold(), "") in ENGINEERING_ROLES
+        key = person.casefold()
+        return not roles or key in listed or roles.get(key, "") in ENGINEERING_ROLES
 
     if engineer(t.assignee):
         return t.assignee
@@ -675,7 +712,8 @@ def release_view(
         key = person.casefold()
         return by_member.get(key) or org.get(key, "")
 
-    worker = {t.key: worker_of(t, manager_of, roles) for t in data.tickets}
+    listed = frozenset(by_member)
+    worker = {t.key: worker_of(t, manager_of, roles, listed) for t in data.tickets}
     assignees = {w for w in worker.values() if w}
 
     # People who manage someone else on this release lead their own ring.
@@ -736,7 +774,7 @@ def release_view(
                 m_tally.add(t, today, has_mr)
             h = health(d_tally, today, dates)
             devs_out.append({
-                "name": dev, "initials": initials(dev), **h,
+                "name": dev, "initials": "?" if dev == NO_ASSIGNEE else initials(dev), **h,
                 "epics": d_epics, "prd": _prd_counts(d_epics),
                 "tickets": [_ticket_view(t, today, mrs_by_key.get(t.key, []), browse,
                                          worker[t.key])
@@ -760,7 +798,8 @@ def release_view(
         {"name": n, "initials": initials(n) if n != "QA owner not set" else "?",
          "count": len(ts),
          "oldest": max(((today - t.since).days for t in ts if t.since), default=None),
-         "tickets": [_ticket_view(t, today, mrs_by_key.get(t.key, []), browse) for t in ts]}
+         "tickets": [_ticket_view(t, today, mrs_by_key.get(t.key, []), browse, worker[t.key])
+                    for t in ts]}
         for n, ts in sorted(qa.items(), key=lambda kv: (kv[0] == "QA owner not set", -len(kv[1])))
     ]
 

@@ -118,11 +118,13 @@ def install(
     @router.post("/releases/refresh")
     def releases_refresh() -> JSONResponse:
         """Read Jira again now (after an edit there), then answer like /releases/data.
-        Runs in the thread pool; the page waits on it for the few seconds a pass takes."""
+        Runs in the thread pool; the page waits on it for the few seconds a pass
+        takes (at most ReleaseMonitor.REFRESH_WAIT, then 202 with what it has).
+        The org chart keeps its own schedule."""
         _need_enabled()
         if monitor is None:
             raise HTTPException(status_code=409, detail="Jira is not configured")
-        monitor.refresh_now()
-        return JSONResponse(_payload())
+        done = monitor.refresh_now()
+        return JSONResponse(_payload(), status_code=200 if done else 202)
 
     app.include_router(router)
