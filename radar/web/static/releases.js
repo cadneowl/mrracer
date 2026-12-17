@@ -1,0 +1,591 @@
+// The Releases page: a timeline per release, managers as rings on it.
+//
+// Everything is computed on the server (radar/releases.py); this file only
+// draws it. Every manager's ring hangs from the Today line — a release is one
+// calendar for everybody — and moves along with it. Its arc is how much of
+// their people's tickets are delivered; its colour is the risk, green to red as
+// the freezes approach with work still to do or in progress. Click a manager to
+// fan out their people; click a person (or a QA owner) for their tickets.
+(function () {
+  "use strict";
+  const SVG = "http://www.w3.org/2000/svg";
+  const STAGES = ["todo", "dev", "verify", "done"];
+  const STAGE_LABEL = { todo: "To do", dev: "In progress", verify: "With QA", done: "Done" };
+  const W = 1200, GUTTER = 250, X0 = 280, X1 = 1150;
+  const AXIS_Y = 64, LANE_TOP = 118, LANE_H = 96, DEV_H = 60;
+
+  const app = document.getElementById("rel-app");
+  const tip = document.getElementById("rel-tip");
+  let data = JSON.parse(document.getElementById("rel-data").textContent || "{}");
+  const state = {
+    release: null,
+    open: new Set(),        // expanded managers, by name
+    focus: null,            // {kind: "manager"|"dev"|"qa", manager, name}
+    ticket: null,           // a ticket key a link pointed at: its card is highlighted
+    milestone: null,        // a milestone key a link pointed at
+  };
+  // Deep links: /releases?release=2027.1.0&manager=<name>&person=<name>&ticket=HUB-1&milestone=code_freeze
+  const linked = new URLSearchParams(location.search);
+  let pendingLink = ["release", "manager", "person", "ticket", "milestone"].some((k) => linked.get(k));
+  let scrollToTicket = false;
+
+  function applyLink(rels) {
+    pendingLink = false;
+    const same = (a, b) => (a || "").toLocaleLowerCase() === (b || "").toLocaleLowerCase();
+    const ri = rels.findIndex((r) => r.name === linked.get("release"));
+    state.release = ri >= 0 ? ri : Math.max(0, rels.findIndex((r) => r.current));
+    const rel = rels[state.release];
+    if (!rel) return;
+    const mName = linked.get("manager"), person = linked.get("person"), key = linked.get("ticket");
+    state.milestone = linked.get("milestone") || null;
+    const m = mName && rel.managers.find((m) => same(m.name, mName));
+    if (m) { state.open.add(m.name); state.focus = { kind: "manager", manager: m.name, name: m.name }; }
+    const pick = (test) => {
+      for (const mm of (m ? [m] : rel.managers)) {
+        const d = mm.devs.find(test);
+        if (d) { state.open.add(mm.name); state.focus = { kind: "dev", manager: mm.name, name: d.name }; return true; }
+      }
+      return false;
+    };
+    if (person) pick((d) => same(d.name, person));
+    if (key) {
+      state.ticket = key.toUpperCase();
+      scrollToTicket = true;
+      const inFocus = state.focus && state.focus.kind === "dev";
+      if (!inFocus && !pick((d) => d.tickets.some((t) => t.key === state.ticket))) {
+        const q = rel.qa.find((q) => q.tickets.some((t) => t.key === state.ticket));
+        if (q) state.focus = { kind: "qa", name: q.name };
+      }
+    }
+  }
+
+  // keep the address bar a link to what is on screen, so it can be copied and shared
+  function syncLink(rel) {
+    const q = new URLSearchParams();
+    q.set("release", rel.name);
+    const f = state.focus;
+    if (f && f.kind !== "qa") q.set("manager", f.manager);
+    if (f && f.kind === "dev") q.set("person", f.name);
+    if (state.ticket) q.set("ticket", state.ticket);
+    if (state.milestone) q.set("milestone", state.milestone);
+    const url = location.pathname + "?" + q.toString();
+    if (url !== location.pathname + location.search) history.replaceState(null, "", url);
+  }
+
+  // ---------------------------------------------------------------- helpers
+  function el(tag, attrs, ...kids) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "class") n.className = v;
+      else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+      else n.setAttribute(k, v === true ? "" : v);
+    }
+    for (const kid of kids.flat()) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return n;
+  }
+  function s(tag, attrs, ...kids) {
+    const n = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+      else n.setAttribute(k, v);
+    }
+    for (const kid of kids.flat()) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return n;
+  }
+  const x = (pos) => X0 + Math.max(0, Math.min(1, pos)) * (X1 - X0);
+  const pct = (v) => Math.round(v * 100) + "%";
+  function fmtDate(iso, withYear) {
+    if (!iso) return "not set";
+    const d = new Date(iso + "T12:00:00");
+    return d.toLocaleDateString(undefined, withYear
+      ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" });
+  }
+  function riskWord(r) {
+    return r < 0.25 ? "on track" : r < 0.5 ? "watch" : r < 0.75 ? "at risk" : "critical";
+  }
+  function arc(cx, cy, r, from, to) {
+    // An SVG path for the arc from `from` to `to` (fractions of a turn, 0 = top).
+    if (to - from >= 0.9999) to = from + 0.9999;
+    const a0 = 2 * Math.PI * from - Math.PI / 2, a1 = 2 * Math.PI * to - Math.PI / 2;
+    const large = to - from > 0.5 ? 1 : 0;
+    return `M ${cx + r * Math.cos(a0)} ${cy + r * Math.sin(a0)} ` +
+           `A ${r} ${r} 0 ${large} 1 ${cx + r * Math.cos(a1)} ${cy + r * Math.sin(a1)}`;
+  }
+
+  function showTip(evt, lines) {
+    tip.replaceChildren(...lines.filter(Boolean).map((l, i) =>
+      el("div", { class: i === 0 ? "rel-tip-title" : "" }, l)));
+    tip.hidden = false;
+    const pad = 14;
+    let left = evt.clientX + pad, top = evt.clientY + pad;
+    const r = tip.getBoundingClientRect();
+    if (left + r.width > window.innerWidth - 8) left = evt.clientX - r.width - pad;
+    if (top + r.height > window.innerHeight - 8) top = evt.clientY - r.height - pad;
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+  }
+  const hideTip = () => { tip.hidden = true; };
+  function tipFor(g) {
+    const st = g.stats || {};
+    return [
+      g.name,
+      `${g.total} ticket${g.total === 1 ? "" : "s"} · ${pct(g.completion)} delivered · ${riskWord(g.risk)}`,
+      `${st.todo || 0} to do · ${st.dev || 0} in progress · ${st.verify || 0} with QA · ${st.done || 0} done`,
+      g.stuck ? `${g.stuck} not moved for 10+ days` : null,
+      g.no_mr ? `${g.no_mr} in progress with no merge request` : null,
+      g.reasons && g.reasons.length && g.risk >= 0.25 ? "Risk: " + g.reasons.join(", ") : null,
+    ];
+  }
+
+  // ------------------------------------------------------------------ rings
+  function ring(cx, cy, r, g, opts) {
+    const w = opts.width || 6;
+    const grp = s("g", { class: "rel-ring" + (opts.cls ? " " + opts.cls : ""), tabindex: 0,
+                         role: "button", "aria-label": `${g.name}: ${pct(g.completion)} delivered, ${riskWord(g.risk)}` });
+    if (g.total && g.risk >= 0.5) {
+      grp.append(s("circle", { cx, cy, r: r + w, fill: g.colour, opacity: 0.12 + 0.18 * g.risk,
+                               class: "rel-halo" }));
+    }
+    grp.append(s("circle", { cx, cy, r, class: "rel-ring-bg", "stroke-width": w }));
+    // the thin inner ring: how the tickets split across the four stages
+    let at = 0;
+    for (const st of STAGES) {
+      const n = (g.stats || {})[st] || 0;
+      if (!g.total || !n) continue;
+      const f = n / g.total;
+      grp.append(s("path", { d: arc(cx, cy, r - w - 1.5, at, at + f), class: "rel-seg rel-seg-" + st,
+                             "stroke-width": 2.2 }));
+      at += f;
+    }
+    if (g.total) {
+      grp.append(s("path", { d: arc(cx, cy, r, 0, Math.max(0.004, g.completion)), stroke: g.colour,
+                             "stroke-width": w, class: "rel-arc" }));
+    }
+    grp.append(s("circle", { cx, cy, r: r - w - 3.5, class: "rel-ring-face" }));
+    grp.append(s("text", { x: cx, y: cy + (opts.small ? 3.5 : 4.5), class: "rel-initials" + (opts.small ? " small" : "") },
+                 g.initials));
+    grp.addEventListener("mousemove", (e) => showTip(e, tipFor(g)));
+    grp.addEventListener("mouseleave", hideTip);
+    if (opts.onclick) {
+      grp.addEventListener("click", opts.onclick);
+      grp.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); opts.onclick(e); } });
+    }
+    return grp;
+  }
+
+  const PRD_WORD = { signed: "PRD signed off", uploaded: "PRD uploaded, not signed off", missing: "no PRD" };
+
+  function prdLine(c) {
+    // "PRD 3 signed · 1 awaiting sign-off · 2 missing", coloured; null without epics
+    if (!c || !(c.signed + c.uploaded + c.missing)) return null;
+    const parts = [];
+    if (c.signed) parts.push(["signed", `${c.signed} signed`]);
+    if (c.uploaded) parts.push(["uploaded", `${c.uploaded} awaiting sign-off`]);
+    if (c.missing) parts.push(["missing", `${c.missing} missing`]);
+    return parts;
+  }
+
+  function prdBeads(cx, cy, r, epics, side) {
+    // one bead per epic on an arc above the ring, clear of the spoke and the name
+    const g = s("g", { class: "rel-prd-beads" });
+    const shown = epics.slice(0, 7);
+    const step = 22, start = -90 - ((shown.length - 1) * step) / 2;
+    shown.forEach((e, i) => {
+      const a = (start + i * step) * Math.PI / 180;
+      const bx = cx + r * Math.cos(a), by = cy + r * Math.sin(a);
+      const b = s("circle", { cx: bx, cy: by, r: 3.6, class: "rel-prd rel-prd-" + e.prd });
+      b.addEventListener("mousemove", (ev) => {
+        ev.stopPropagation();
+        showTip(ev, [`${e.key} · ${e.summary}`, `${PRD_WORD[e.prd]} · epic is ${e.status}`,
+                     ...e.files.map((f) => "📄 " + f)]);
+      });
+      b.addEventListener("mouseleave", hideTip);
+      if (e.url) b.addEventListener("click", (ev) => { ev.stopPropagation(); window.open(e.url, "_blank", "noopener"); });
+      g.append(b);
+    });
+    if (epics.length > shown.length) {
+      g.append(s("text", { x: cx + (side > 0 ? r + 4 : -r - 4), y: cy - r + 3, class: "rel-prd-more" + (side > 0 ? "" : " end") },
+                 "+" + (epics.length - shown.length)));
+    }
+    return g;
+  }
+
+  function stageBar(stats, total, width) {
+    const bar = el("span", { class: "rel-bar", style: `width:${width}px` });
+    for (const st of STAGES) {
+      const n = stats[st] || 0;
+      if (!n) continue;
+      bar.append(el("span", { class: "rel-bar-" + st, style: `flex:${n}`, title: `${STAGE_LABEL[st]}: ${n}` }));
+    }
+    if (!total) bar.append(el("span", { class: "rel-bar-empty", style: "flex:1" }));
+    return bar;
+  }
+
+  // --------------------------------------------------------------- timeline
+  function axis(svg, rel, height) {
+    const ms = rel.milestones.filter((m) => m.pos !== null);
+    for (let i = 0; i < ms.length - 1; i++) {
+      svg.append(s("rect", { x: x(ms[i].pos), y: AXIS_Y - 22, width: Math.max(0, x(ms[i + 1].pos) - x(ms[i].pos)),
+                             height: height - AXIS_Y + 10, class: "rel-phase" + (i % 2 ? " alt" : "") }));
+    }
+    const ko = rel.milestones.find((m) => m.key === "kick_off");
+    const rl = rel.milestones.find((m) => m.key === "release");
+    if (ko && ko.date && rl && rl.date) {
+      const d0 = new Date(ko.date + "T12:00:00"), d1 = new Date(rl.date + "T12:00:00");
+      const span = (d1 - d0) / 864e5;
+      for (let d = 7; d < span; d += 7) {
+        svg.append(s("line", { x1: x(d / span), x2: x(d / span), y1: AXIS_Y - 4, y2: AXIS_Y + 4, class: "rel-week" }));
+      }
+    }
+    svg.append(s("line", { x1: X0, x2: X1, y1: AXIS_Y, y2: AXIS_Y, class: "rel-axis-bg" }));
+    if (rel.today_pos !== null) {
+      svg.append(s("line", { x1: X0, x2: x(rel.today_pos), y1: AXIS_Y, y2: AXIS_Y, class: "rel-axis-done",
+                             stroke: "url(#rel-axis)" }));
+    }
+    svg.append(s("path", { d: `M ${X1 + 4} ${AXIS_Y - 7} L ${X1 + 16} ${AXIS_Y} L ${X1 + 4} ${AXIS_Y + 7}`,
+                           class: "rel-arrow" }));
+    for (const m of ms) {
+      const mx = x(m.pos);
+      svg.append(s("line", { x1: mx, x2: mx, y1: AXIS_Y + 12, y2: height - 12, class: "rel-guide" }));
+      const g = s("g", { class: "rel-ms" + (m.passed ? " passed" : "") + (m.key === state.milestone ? " linked" : "") });
+      g.append(s("line", { x1: mx, x2: mx, y1: AXIS_Y - 12, y2: AXIS_Y + 12, class: "rel-ms-tick" }));
+      g.append(s("text", { x: mx, y: AXIS_Y - 20, class: "rel-ms-short" }, m.short));
+      g.append(s("text", { x: mx, y: AXIS_Y + 28, class: "rel-ms-date" }, fmtDate(m.date)));
+      g.addEventListener("mousemove", (e) => showTip(e, [m.label, fmtDate(m.date, true), m.passed ? "passed" : null]));
+      g.addEventListener("mouseleave", hideTip);
+      svg.append(g);
+    }
+    // milestones with no date yet: named at the end of the line, so their absence shows
+    const unset = rel.milestones.filter((m) => m.pos === null);
+    if (unset.length) {
+      svg.append(s("text", { x: X1, y: AXIS_Y - 40, class: "rel-ms-unset" },
+                   unset.map((m) => m.short).join(" · ") + " — dates not set"));
+    }
+  }
+
+  function timeline(rel) {
+    const managers = rel.managers;
+    // Everyone is on the same calendar: every manager's ring hangs under Today.
+    const tp = rel.today_pos === null ? 0 : Math.max(0, Math.min(1, rel.today_pos));
+    const tx = x(tp);
+    const fanRight = tx < X1 - 380;
+    let height = LANE_TOP;
+    const lanes = managers.map((m) => {
+      const open = state.open.has(m.name);
+      const h = open ? Math.max(LANE_H, m.devs.length * DEV_H + 28) : LANE_H;
+      const lane = { m, top: height, h, open };
+      height += h;
+      return lane;
+    });
+    height = Math.max(height + 24, LANE_TOP + 40);
+    const svg = s("svg", { viewBox: `0 0 ${W} ${height}`, class: "rel-svg", role: "img",
+                           "aria-label": `Timeline of ${rel.name}` });
+    svg.append(s("defs", {},
+      s("linearGradient", { id: "rel-axis", x1: 0, x2: 1 },
+        s("stop", { offset: "0%", "stop-color": "#3b82f6", "stop-opacity": 0.9 }),
+        s("stop", { offset: "100%", "stop-color": "#22c55e", "stop-opacity": 0.9 }))));
+    lanes.forEach((ln, i) => {
+      svg.append(s("rect", { x: 0, y: ln.top, width: W, height: ln.h,
+                             class: "rel-lane" + (i % 2 ? " alt" : "") + (ln.open ? " open" : "") }));
+    });
+    axis(svg, rel, height);
+
+    // today, and the managers hanging from it
+    svg.append(s("line", { x1: tx, x2: tx, y1: AXIS_Y - 8, y2: height - 8, class: "rel-today" }));
+    const label = "Today · " + fmtDate(rel.today);
+    const lw = label.length * 6.4 + 16;
+    svg.append(s("rect", { x: tx - lw / 2, y: AXIS_Y + 36, width: lw, height: 18, rx: 9, class: "rel-today-pill" }));
+    svg.append(s("text", { x: tx, y: AXIS_Y + 49, class: "rel-today-text" }, label));
+
+    lanes.forEach((ln) => {
+      const m = ln.m, cy = ln.top + ln.h / 2;
+      const toggle = () => {
+        if (state.open.has(m.name)) state.open.delete(m.name); else state.open.add(m.name);
+        state.focus = { kind: "manager", manager: m.name, name: m.name };
+        render();
+      };
+      const fo = s("foreignObject", { x: 12, y: cy - (LANE_H - 8) / 2, width: GUTTER - 20, height: LANE_H - 8 });
+      fo.append(el("div", { class: "rel-label" + (m.unmapped ? " unmapped" : ""), onclick: toggle },
+        el("div", { class: "rel-label-name" },
+          el("span", { class: "rel-caret" + (ln.open ? " open" : "") }, "▸"), m.name),
+        el("div", { class: "rel-label-meta" },
+          `${m.total} ticket${m.total === 1 ? "" : "s"} · ${m.devs.length} ${m.devs.length === 1 ? "person" : "people"}`),
+        stageBar(m.stats, m.total, 170),
+        prdLine(m.prd) ? el("div", { class: "rel-label-prd" }, "PRD ",
+          prdLine(m.prd).map(([k, t], i) => el("span", { class: "rel-prd-t-" + k }, (i ? " · " : "") + t))) : null));
+      svg.append(fo);
+      svg.append(s("line", { x1: GUTTER, x2: tx - 36, y1: cy, y2: cy, class: "rel-leader" }));
+
+      if (ln.open && m.devs.length) {
+        // the fan: one ring per person, beside the manager, a spoke to each
+        const n = m.devs.length;
+        const dx = fanRight ? tx + 150 : tx - 150;
+        m.devs.forEach((d, j) => {
+          const dy = ln.top + 20 + DEV_H / 2 + j * DEV_H + (ln.h - 28 - n * DEV_H) / 2;
+          const sx = tx + (fanRight ? 30 : -30);
+          svg.append(s("path", { d: `M ${sx} ${cy} C ${(sx + dx) / 2} ${cy}, ${(sx + dx) / 2} ${dy}, ${dx + (fanRight ? -17 : 17)} ${dy}`,
+                                 class: "rel-link rel-enter", stroke: d.colour }));
+          const focused = state.focus && state.focus.kind === "dev" && state.focus.name === d.name &&
+                          state.focus.manager === m.name;
+          const dg = ring(dx, dy, 15, d, { width: 4, small: true, cls: "rel-dev" + (focused ? " focused" : ""),
+            onclick: (e) => { e.stopPropagation(); state.focus = { kind: "dev", manager: m.name, name: d.name }; render(true); } });
+          dg.classList.add("rel-enter");
+          dg.style.animationDelay = (j * 25) + "ms";
+          svg.append(dg);
+          if (d.epics && d.epics.length) {
+            const beads = prdBeads(dx, dy, 22, d.epics, fanRight ? 1 : -1);
+            beads.classList.add("rel-enter");
+            svg.append(beads);
+          }
+          const lx = fanRight ? dx + 24 : dx - 24;
+          const name = s("text", { x: lx, y: dy - 1, class: "rel-dev-name" + (fanRight ? "" : " end") }, d.name);
+          const parts = [];
+          STAGES.forEach((st, k) => {
+            if (k) parts.push(" · ");
+            parts.push(s("tspan", { class: "rel-t-" + st }, `${d.stats[st]} ${{ todo: "to do", dev: "in progress", verify: "with QA", done: "done" }[st]}`));
+          });
+          if (d.stuck) parts.push(s("tspan", { class: "rel-t-stuck" }, `  · ${d.stuck} stuck`));
+          const pl = prdLine(d.prd);
+          if (pl) {
+            parts.push(s("tspan", { class: "rel-t-prd" }, "  · PRD "));
+            pl.forEach(([k, t], i) => parts.push(s("tspan", { class: "rel-prd-t-" + k }, (i ? " · " : "") + t)));
+          }
+          const sub = s("text", { x: lx, y: dy + 12, class: "rel-dev-sub" + (fanRight ? "" : " end") }, parts);
+          name.classList.add("rel-enter"); sub.classList.add("rel-enter");
+          svg.append(name, sub);
+        });
+      }
+      const focused = state.focus && state.focus.kind === "manager" && state.focus.name === m.name;
+      svg.append(ring(tx, cy, 26, m, { width: 7, cls: "rel-mgr" + (focused ? " focused" : "") + (m.unmapped ? " unmapped" : ""),
+                                       onclick: toggle }));
+      const side = fanRight || !ln.open ? tx - 40 : tx + 40;
+      svg.append(s("text", { x: side, y: cy + 4, class: "rel-ring-pct" + (side < tx ? " end" : "") },
+                   m.total ? pct(m.completion) : "—"));
+    });
+    return svg;
+  }
+
+  function setup(rel) {
+    // Nobody's manager is known: say why, and who is waiting to be placed.
+    const org = data.org || {};
+    const byTeam = {};
+    for (const p of rel.unmapped_people) (byTeam[p.team || "No Jira team"] ||= []).push(p);
+    return el("section", { class: "rel-setup" },
+      el("div", { class: "rel-section-title" }, "Managers unknown",
+        el("span", { class: "rel-hint" },
+          org.error ? org.error + ". " : "",
+          `${rel.unmapped_people.length} people have tickets in ${rel.name}; their managers appear as rings once the org chart answers.`)),
+      el("div", { class: "rel-setup-teams" }, Object.entries(byTeam).map(([team, ps]) =>
+        el("div", { class: "rel-setup-team" },
+          el("div", { class: "rel-setup-team-name" }, team),
+          ps.map((p) => el("div", { class: "rel-setup-person" }, p.name, el("span", { class: "rel-count" }, p.tickets)))))));
+  }
+
+  // ------------------------------------------------------------- QA owners
+  function qaStrip(rel) {
+    if (!rel.qa.length) return null;
+    const max = Math.max(...rel.qa.map((q) => q.count));
+    return el("section", { class: "rel-qa" },
+      el("div", { class: "rel-section-title" }, "With QA",
+        el("span", { class: "rel-hint" }, "tickets waiting on verification, by the ticket's QA owner")),
+      el("div", { class: "rel-qa-row" }, rel.qa.map((q) => {
+        const size = 34 + Math.round(22 * q.count / max);
+        const focused = state.focus && state.focus.kind === "qa" && state.focus.name === q.name;
+        const heat = q.oldest === null ? 0 : Math.min(1, q.oldest / 21);
+        return el("button", {
+          class: "rel-qa-chip" + (focused ? " focused" : "") + (q.initials === "?" ? " unset" : ""),
+          onclick: () => { state.focus = { kind: "qa", name: q.name }; render(true); },
+          title: `${q.name}: ${q.count} to verify` + (q.oldest !== null ? `, oldest ${q.oldest} days in its stage` : ""),
+        },
+          el("span", { class: "rel-qa-bubble", style: `width:${size}px;height:${size}px;` +
+                       `border-color:hsl(${Math.round(200 - 200 * heat)},70%,55%)` },
+            el("b", {}, q.count)),
+          el("span", { class: "rel-qa-name" }, q.name));
+      })));
+  }
+
+  // ------------------------------------------------------------- the board
+  function findFocus(rel) {
+    const f = state.focus;
+    if (!f) return null;
+    if (f.kind === "qa") {
+      const q = rel.qa.find((q) => q.name === f.name);
+      return q && { title: q.name, sub: "QA owner · tickets waiting on verification", tickets: q.tickets, qa: true };
+    }
+    const m = rel.managers.find((m) => m.name === f.manager);
+    if (!m) return null;
+    if (f.kind === "manager") {
+      return { title: m.name, sub: (m.unmapped ? "People no manager lists yet" : "Manager") +
+               ` · ${m.devs.length} people · ${riskWord(m.risk)}`, group: m,
+               tickets: m.devs.flatMap((d) => d.tickets) };
+    }
+    const d = m.devs.find((d) => d.name === f.name);
+    return d && { title: d.name, sub: `${m.name} · ${riskWord(d.risk)}`, group: d, tickets: d.tickets };
+  }
+
+  function card(t, qaView) {
+    return el("article", { class: "rel-card" + (t.stuck ? " stuck" : "") + (t.key === state.ticket ? " linked" : ""),
+                           "data-key": t.key },
+      el("div", { class: "rel-card-top" },
+        t.url ? el("a", { href: t.url, target: "_blank", rel: "noopener", class: "rel-key" }, t.key)
+              : el("span", { class: "rel-key" }, t.key),
+        el("span", { class: "rel-type rel-type-" + (t.type || "").toLowerCase().replace(/[^a-z]+/g, "-") }, t.type),
+        t.days !== null ? el("span", { class: "rel-days" + (t.stuck ? " stuck" : ""),
+                                       title: "days since it last changed stage" }, `${t.days}d`) : null),
+      el("div", { class: "rel-card-sum" }, t.summary),
+      t.parent ? el("div", { class: "rel-card-parent", title: t.parent_summary }, "↳ " + t.parent + (t.parent_summary ? " · " + t.parent_summary : "")) : null,
+      el("div", { class: "rel-card-foot" },
+        el("span", { class: "rel-status" }, t.status),
+        qaView ? el("span", { class: "rel-who" }, "dev: " + t.assignee)
+               : (t.stage === "verify" ? el("span", { class: "rel-who qa" + (t.qa ? "" : " unset") },
+                                            "QA: " + (t.qa || "not set")) : null),
+        t.prd ? el("span", { class: "rel-prd-chip rel-prd-chip-" + t.prd,
+                              title: t.prd_files.length ? t.prd_files.join("\n") : PRD_WORD[t.prd] },
+                   { signed: "✓ PRD signed off", uploaded: "PRD uploaded · not signed", missing: "No PRD" }[t.prd]) : null,
+        t.mrs.map((mr) => el("a", { href: mr.url, target: "_blank", rel: "noopener",
+                                    class: "rel-mr rel-mr-" + (mr.draft ? "draft" : mr.state),
+                                    title: mr.title }, "!" + mr.iid))));
+  }
+
+  function board(rel) {
+    const f = findFocus(rel);
+    if (!f) {
+      return el("section", { class: "rel-board empty" },
+        el("p", { class: "rel-hint" }, "Click a ring to open a manager's people; click a person or a QA owner for their tickets."));
+    }
+    const cols = f.qa ? ["verify"] : STAGES;
+    return el("section", { class: "rel-board" },
+      el("div", { class: "rel-board-head" },
+        el("div", {},
+          el("div", { class: "rel-board-title" }, f.title),
+          el("div", { class: "rel-hint" }, f.sub)),
+        f.group ? el("div", { class: "rel-board-stats" },
+          el("span", { class: "rel-risk", style: `background:${f.group.colour}` }, riskWord(f.group.risk)),
+          `${pct(f.group.completion)} delivered`,
+          f.group.reasons && f.group.reasons.length && f.group.risk >= 0.25
+            ? el("span", { class: "rel-hint" }, " · " + f.group.reasons.join(", ")) : null) : null,
+        el("button", { class: "link-btn", onclick: () => { state.focus = null; state.ticket = null; render(); } }, "close ✕")),
+      el("div", { class: "rel-cols cols-" + cols.length }, cols.map((st) => {
+        const ts = f.tickets.filter((t) => t.stage === st);
+        return el("div", { class: "rel-col" },
+          el("div", { class: "rel-col-head rel-col-" + st }, STAGE_LABEL[st], el("span", { class: "rel-count" }, ts.length)),
+          ts.length ? ts.map((t) => card(t, f.qa)) : el("div", { class: "rel-col-empty" }, "—"));
+      })));
+  }
+
+  // ------------------------------------------------------------- the page
+  function header(rel) {
+    const o = rel.overall;
+    const big = s("svg", { viewBox: "0 0 80 80", class: "rel-donut" });
+    big.append(ring(40, 40, 32, { ...o, name: rel.name, initials: pct(o.completion) }, { width: 8 }));
+    return el("section", { class: "rel-head" },
+      big,
+      el("div", { class: "rel-head-main" },
+        el("div", { class: "rel-title" }, rel.name,
+          el("span", { class: "rel-risk", style: `background:${o.colour}` }, riskWord(o.risk)),
+          rel.released ? el("span", { class: "badge" }, "released") : null),
+        el("div", { class: "rel-hint" },
+          `${fmtDate((rel.milestones[0] || {}).date, true)} → ${fmtDate((rel.milestones[4] || {}).date, true)}`,
+          rel.next ? ` · ${rel.next.days === 0 ? "today" : rel.next.days + " day" + (rel.next.days === 1 ? "" : "s") + " to"} ${rel.next.label}` : ""),
+        el("div", { class: "rel-head-bar" }, stageBar(o.stats, o.total, 320),
+          el("span", { class: "rel-legend" }, STAGES.map((st) =>
+            el("span", { class: "rel-legend-item" }, el("i", { class: "rel-dot rel-bar-" + st }),
+               `${STAGE_LABEL[st]} ${o.stats[st]}`))))),
+      el("div", { class: "rel-head-side" },
+        el("div", { class: "rel-big" }, o.total, el("small", {}, " tickets")),
+        o.stuck ? el("div", { class: "rel-hint" }, `${o.stuck} not moved for 10+ days`) : null,
+        prdLine(rel.prd) ? el("div", { class: "rel-hint rel-label-prd" }, `${rel.prd.signed + rel.prd.uploaded + rel.prd.missing} epics · PRD `,
+          prdLine(rel.prd).map(([k, t], i) => el("span", { class: "rel-prd-t-" + k }, (i ? " · " : "") + t))) : null,
+        rel.jira_url ? el("a", { href: rel.jira_url, target: "_blank", rel: "noopener" }, "Jira release report ↗") : null));
+  }
+
+  function notices(rel) {
+    const out = [];
+    if (data.error) out.push(el("div", { class: "flash bad" }, data.error));
+    if (rel.error) out.push(el("div", { class: "flash bad" }, rel.error));
+    if (data.loading) out.push(el("div", { class: "flash" }, "Reading Jira… this page fills in by itself."));
+    if (rel.phases_error) {
+      out.push(el("div", { class: "flash bad" }, "Could not read the release's Phases from Jira: " + rel.phases_error));
+    }
+    if (rel.missing_milestones.length) {
+      out.push(el("div", { class: "flash" }, `No date for ${rel.missing_milestones.join(", ")}: add it to the Phases on the `,
+        rel.jira_url ? el("a", { href: rel.jira_url.replace("/tab/release-report-all-issues", ""), target: "_blank", rel: "noopener" }, "Jira release page")
+                     : "Jira release page",
+        ", or enter it under ", el("a", { href: "/settings#releases" }, "Settings → Releases"), "."));
+    }
+    if (rel.managers.length && data.org && data.org.error) {
+      out.push(el("div", { class: "flash" }, "Org chart: " + data.org.error + " — showing the last one read."));
+    }
+    return out;
+  }
+
+  function legend() {
+    return el("div", { class: "rel-explain" },
+      el("span", {}, el("b", {}, "Rings"), " — managers, all on Today: one calendar for everybody."),
+      el("span", {}, el("b", {}, "Arc"), " — completion. ", el("b", {}, "Colour"), " — risk: green on track → red critical."),
+      el("span", {}, el("b", {}, "Inner ring"), " — ",
+        STAGES.map((st) => el("span", { class: "rel-legend-item" }, el("i", { class: "rel-dot rel-bar-" + st }), STAGE_LABEL[st]))),
+      el("span", {}, el("b", {}, "Beads"), " — a person's epics: ",
+        ["signed", "uploaded", "missing"].map((k) => el("span", { class: "rel-legend-item" },
+          el("i", { class: "rel-dot rel-prd-dot-" + k }), { signed: "PRD signed off", uploaded: "PRD uploaded", missing: "no PRD" }[k]))));
+  }
+
+  function render(scroll) {
+    hideTip();
+    const rels = data.releases || [];
+    if (!rels.length) { app.replaceChildren(el("p", { class: "rel-hint" }, "No releases tracked.")); return; }
+    if (pendingLink) applyLink(rels);
+    if (state.release === null || state.release >= rels.length) {
+      const cur = rels.findIndex((r) => r.current);
+      const live = rels.findIndex((r) => r.today_pos !== null && r.today_pos >= 0 && r.today_pos <= 1);
+      state.release = cur >= 0 ? cur : live >= 0 ? live : 0;
+    }
+    const rel = rels[state.release];
+    syncLink(rel);
+    const tabs = rels.length > 1 ? el("nav", { class: "rel-tabs" }, rels.map((r, i) =>
+      el("button", { class: "rel-tab" + (i === state.release ? " active" : ""),
+                     onclick: () => { state.release = i; state.open.clear(); state.focus = null;
+                                      state.ticket = null; state.milestone = null; render(); } },
+        el("i", { class: "rel-dot", style: `background:${r.overall.colour}` }), r.name))) : null;
+    app.replaceChildren(...[
+      tabs,
+      ...notices(rel),
+      header(rel),
+      el("section", { class: "rel-canvas" }, timeline(rel), legend()),
+      rel.managers.length ? null : setup(rel),
+      qaStrip(rel),
+      board(rel),
+      el("div", { class: "rel-foot rel-hint" },
+        data.checked_at ? `Read from Jira ${new Date(data.checked_at).toLocaleTimeString()} · every ${data.poll_minutes} min` : "",
+        data.org && data.org.source === "ekb" && data.org.as_of ? ` · org chart from EKB, as of ${String(data.org.as_of).slice(0, 10)}` : ""),
+    ].filter(Boolean));
+    if (scroll) {
+      const b = app.querySelector(".rel-board");
+      if (b) b.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    if (scrollToTicket) {
+      scrollToTicket = false;
+      const c = app.querySelector(".rel-card.linked");
+      if (c) c.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  async function reload() {
+    try {
+      const r = await fetch("/releases/data", { headers: { Accept: "application/json" } });
+      if (r.ok) { data = await r.json(); render(); }
+    } catch (_) { /* keep what is on screen */ }
+  }
+
+  render();
+  setInterval(reload, (data.loading ? 0.25 : 2) * 60 * 1000);
+  if (data.loading) setTimeout(reload, 8000);
+})();

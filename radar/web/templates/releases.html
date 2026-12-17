@@ -1,0 +1,19 @@
+{% extends "page.html" %}
+{% block title %}Releases — radar{% endblock %}
+{% block subtitle %}release tracking{% endblock %}
+{% block body %}
+{% if enabled %}
+<div id="rel-app" class="rel" aria-live="polite"></div>
+<div id="rel-tip" class="rel-tip" hidden></div>
+<script type="application/json" id="rel-data">{{ data }}</script>
+{% else %}
+<section class="card rel-off">
+  <h2>Release tracking is off</h2>
+  <p>Name the Jira project and the releases to track under
+     {% if not request.state.accounts or (request.state.account and request.state.account.is_admin) %}<a href="/settings#releases">Settings → Releases</a>{% else %}Settings → Releases (an admin's job){% endif %},
+     then restart radar. Kick off and release dates come from the Jira version; feature freeze,
+     code freeze and internal release are entered there.</p>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}{% if enabled %}<script src="/static/releases.js?v={{ releases_js_version }}"></script>{% endif %}{% endblock %}

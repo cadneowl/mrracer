@@ -71,6 +71,38 @@ def _make_jenkins_monitor(config):
     return JenkinsMonitor(config.jenkins.jobs, client)
 
 
+def _make_release_monitor(config):
+    """The Releases page's Jira reader, or None when no release is tracked or
+    there is no Jira login (the page then says which variables to set)."""
+    if not config.releases.enabled:
+        return None
+    from .jira_client import JiraClient
+    from .releases import ReleaseMonitor
+
+    try:
+        client = JiraClient.from_env()
+    except ConfigError as exc:
+        log.warning("release tracking disabled: %s", exc.args[0].splitlines()[0])
+        return None
+    org = None
+    rc = config.releases
+    if rc.ekb_url:
+        from .ekb_client import EkbClient, OrgDirectory, ekb_token
+
+        token = ekb_token()
+        if not token:
+            log.warning("releases: ekb_url is set but EKB_MCP_TOKEN is not — no managers from EKB")
+        else:
+            if not rc.ekb_verify_ssl:
+                log.warning("releases.ekb_verify_ssl is false — EKB's certificate is NOT verified")
+            org = OrgDirectory(
+                EkbClient(rc.ekb_url, token, ca_file=rc.ekb_ca_file or None,
+                          verify=rc.ekb_verify_ssl),
+                refresh_hours=rc.org_refresh_hours,
+            )
+    return ReleaseMonitor(rc, client, org)
+
+
 def cmd_poll_once(args) -> int:
     config = load_config(args.config)
     with Database(str(config.database_path)) as db:
@@ -153,24 +185,152 @@ def cmd_serve(args) -> int:
             config.jenkins.poll_interval_seconds,
         )
 
+    releases = _make_release_monitor(config)
+    if releases is not None:
+        from .scheduler import add_releases_job
+
+        add_releases_job(scheduler, releases, config.releases.poll_interval_minutes)
+        rc = config.releases
+        log.info(
+            "tracking releases of %s: %s, every %d min; managers from %s",
+            rc.project,
+            f"up to {rc.max_releases} found in Jira" if rc.auto
+            else f"{len(rc.versions)} pinned",
+            rc.poll_interval_minutes,
+            "EKB's org chart" if releases.has_org
+            else ("the config" if rc.managers else "nowhere yet"),
+        )
+
     if scheduler.get_jobs():
         scheduler.start()
 
     app = create_app(
-        config, db_path, poll_now=runner.run if runner else None, jenkins=monitor
+        config, db_path, poll_now=runner.run if runner else None, jenkins=monitor,
+        releases=releases,
     )
+    _warn_about_accounts(config, db_path, args.host)
 
+    # Single worker on purpose: the poller (APScheduler) and the in-memory
+    # command-job registry live in this process. Running multiple workers
+    # would start N pollers and split job state across processes.
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=args.host,
+            port=args.port,
+            log_level="warning",
+            timeout_graceful_shutdown=3,
+            # Behind Caddy: believe X-Forwarded-For/-Proto from it only, so
+            # sign-in limits see each user's own address and cookies are Secure.
+            proxy_headers=bool(config.auth.trusted_proxies),
+            forwarded_allow_ips=list(config.auth.trusted_proxies) or None,
+        )
+    )
+    app.state.server = server  # the Settings page's Restart asks it to stop
+    app.state.can_restart = True
     try:
-        # Single worker on purpose: the poller (APScheduler) and the in-memory
-        # command-job registry live in this process. Running multiple workers
-        # would start N pollers and split job state across processes.
-        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+        server.run()
     finally:
         # `running` rather than a None check: with neither GitLab credentials nor
         # Jenkins jobs there is nothing to schedule, and shutting down a
         # scheduler that was never started raises.
         if scheduler.running:
             scheduler.shutdown(wait=False)
+    if getattr(app.state, "restart_requested", False):
+        # Settings saved and Restart pressed: start again in this process, with
+        # the same command line and environment, so config.yaml is read anew.
+        log.warning("restarting to apply config.yaml")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+    return 0
+
+
+def _warn_about_accounts(config, db_path: str, host: str) -> None:
+    from . import users as usersvc
+
+    if not config.auth.accounts:
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            log.warning(
+                "serving on %s with no sign-in (auth.mode: none): anyone who can reach this "
+                "port can run skills and change Settings. On a server set auth.mode: password.",
+                host,
+            )
+        return
+    with Database(db_path) as db:
+        if usersvc.count(db) == 0:
+            log.warning(
+                "sign-in is on and there are no accounts yet — create the first admin with "
+                "`radar users add <name> --admin`"
+            )
+    if not config.auth.trusted_proxies:
+        log.warning(
+            "auth.trusted_proxies is empty — behind a reverse proxy, name it there so "
+            "sign-in limits see each user's own address and cookies are marked Secure"
+        )
+
+
+def cmd_users(args) -> int:
+    """Accounts from the server's command line: the first admin, and a way back
+    in for an admin who lost their password."""
+    import getpass
+
+    from . import users as usersvc
+
+    config = load_config(args.config)
+    if not config.auth.accounts:
+        print("note: auth.mode is not 'password' in config.yaml, so radar does not ask anyone "
+              "to sign in yet", file=sys.stderr)
+    with Database(str(config.database_path)) as db:
+        try:
+            if args.action == "list":
+                for u in usersvc.list_(db):
+                    flags = [f for f, on in (("admin", u["is_admin"]), ("disabled", u["disabled"]),
+                             ("temporary password", u["must_change_password"])) if on]
+                    gitlab = f" @{u['gitlab_username']}" if u["gitlab_username"] else ""
+                    print(f"{u['name']}{gitlab}  {u['display_name']}  {', '.join(flags)}".rstrip())
+                return 0
+            if not args.name:
+                print("a user name is needed", file=sys.stderr)
+                return 2
+            if args.action == "add":
+                password = None
+                if args.password:
+                    password = getpass.getpass(f"password for {args.name}: ")
+                    if password != getpass.getpass("again: "):
+                        print("the two passwords are not the same", file=sys.stderr)
+                        return 2
+                user, secret = usersvc.add(
+                    db, args.name, by=None, admin=args.admin,
+                    display_name=args.display_name or "", gitlab_username=args.gitlab or "",
+                    password=password,
+                )
+                role = "admin" if user["is_admin"] else "member"
+                if password is None:
+                    print(f"added {user['name']} ({role}). "
+                          f"Temporary password, shown once: {secret}")
+                    print("They choose their own at first sign-in.")
+                else:
+                    print(f"added {user['name']} ({role}).")
+            elif args.action == "reset":
+                secret = usersvc.reset_password(db, args.name, by=None)
+                print(f"new temporary password for {args.name}, shown once: {secret}")
+            elif args.action == "set-password":
+                password = getpass.getpass(f"new password for {args.name}: ")
+                if password != getpass.getpass("again: "):
+                    print("the two passwords are not the same", file=sys.stderr)
+                    return 2
+                usersvc.set_password(db, args.name, password)
+                print(f"password set for {args.name}; their other sign-ins are ended.")
+            elif args.action in ("disable", "enable"):
+                usersvc.set_disabled(db, args.name, args.action == "disable", by=None)
+                print(f"{args.name} {args.action}d.")
+            elif args.action in ("admin", "member"):
+                usersvc.set_admin(db, args.name, args.action == "admin", by=None)
+                print(f"{args.name} is now {'an admin' if args.action == 'admin' else 'a member'}.")
+        except usersvc.AccountError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
     return 0
 
 
@@ -298,6 +458,25 @@ def build_parser() -> argparse.ArgumentParser:
         f"./{DEFAULT_CAPTURE_DIR}) for `radar diagnose-stream` to read back",
     )
     serve.set_defaults(func=cmd_serve)
+
+    users = sub.add_parser(
+        "users", help="manage sign-in accounts (auth.mode: password)",
+        description="Accounts for a radar server. Create the first admin here; after that, "
+        "admins manage accounts on the Users page.",
+    )
+    users.add_argument(
+        "action",
+        choices=["list", "add", "reset", "set-password", "disable", "enable", "admin", "member"],
+    )
+    users.add_argument("name", nargs="?")
+    users.add_argument("--admin", action="store_true", help="add: make them an admin")
+    users.add_argument("--display-name", help="add: the name shown on the page")
+    users.add_argument("--gitlab", help="add: their GitLab username (their default board view)")
+    users.add_argument(
+        "--password", action="store_true",
+        help="add: type a password now instead of a temporary one",
+    )
+    users.set_defaults(func=cmd_users)
     return parser
 
 

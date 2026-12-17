@@ -103,3 +103,16 @@ def add_jenkins_job(
         max_instances=1,
         coalesce=True,
     )
+
+
+def add_releases_job(scheduler: BackgroundScheduler, monitor, minutes: int) -> None:
+    """Keep the Releases page's read of Jira fresh."""
+    scheduler.add_job(
+        monitor.refresh,
+        trigger="interval",
+        minutes=minutes,
+        id="releases",
+        next_run_time=datetime.now(UTC),  # the page should not open empty
+        max_instances=1,
+        coalesce=True,
+    )
