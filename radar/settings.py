@@ -326,8 +326,9 @@ SECTIONS: list[dict[str, Any]] = [
     {
         "id": "auth", "title": "Sign-in", "root": "auth", "type": "object",
         "intro": "none: no sign-in (one person's machine). password: radar's own accounts, "
-                 "managed under Users. oidc: sign in with the company's OpenID Connect provider (e.g. Auth0); "
-                 "accounts are made at first sign-in. Turning sign-in off on a server opens "
+                 "managed under Users. oidc: sign in with the company's OpenID Connect "
+                 "provider (e.g. Auth0); accounts are made at first sign-in for the allowed "
+                 "domains. Turning sign-in off on a server opens "
                  "radar to anyone who can reach it.",
         "fields": [
             _f("mode", "Mode", "choice", choices=list(AUTH_MODES), default="none"),

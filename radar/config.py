@@ -1903,11 +1903,16 @@ def _parse_oidc(raw: object, mode: str) -> OidcConfig:
         if not isinstance(v, bool):
             raise ConfigError(f"auth.oidc.{key}: expected true or false")
         flags[key] = v
+    domains = strings("allowed_domains")
+    if flags["auto_create"] and not domains:
+        # new accounts can run skills on this server: never for anyone at all
+        raise ConfigError("auth.oidc.allowed_domains: list your company's domains, or set "
+                          "auto_create: false so only people an admin added can sign in")
     return OidcConfig(
         issuer=issuer, client_id=client_id,
         label=str(raw.get("label") or "single sign-on").strip(),
         audience=str(raw.get("audience") or "").strip(), redirect_uri=redirect,
-        allowed_domains=strings("allowed_domains"), admins=strings("admins"), **flags,
+        allowed_domains=domains, admins=strings("admins"), **flags,
     )
 
 

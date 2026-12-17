@@ -1105,11 +1105,46 @@ def create_app(
         account = getattr(request.state, "account", None) if request is not None else None
         if not account:
             return None, ""
+        memo = getattr(request.state, "who_memo", None)  # once per request and team
+        if memo is None:
+            memo = request.state.who_memo = {}
+        if under in memo:
+            return memo[under]
+        memo[under] = _resolve_who(account, under)
+        return memo[under]
+
+    def _resolve_who(account: dict, under: str) -> tuple[MyTeam | None, str]:
         org = releases.org_directory if releases is not None else None
         people = org.people() if org is not None else []
         known = _known_gitlab()
         return (resolve(people, account, known, org.as_of if org else "", under=under),
                 own_gitlab(people, account, known))
+
+    def _has_open_mrs(usernames: tuple[str, ...]) -> bool:
+        if not usernames:
+            return False
+        with Database(db_path) as db:
+            marks = ",".join("?" * len(usernames))
+            return db.conn.execute(
+                f"SELECT 1 FROM mr_snapshots WHERE state = 'opened' AND author IN ({marks}) "
+                "LIMIT 1", usernames).fetchone() is not None
+
+    def _team_missing(request: Request | None, under: str) -> str:
+        """Why a "my team" view could not be shown, in words the viewer can act on."""
+        account = getattr(request.state, "account", None) if request is not None else None
+        org = releases.org_directory if releases is not None else None
+        if org is None:
+            return ("Teams come from EKB's org chart, which this radar does not read "
+                    "(set releases.ekb_url and EKB_MCP_TOKEN). Showing all MRs.")
+        if not org.people():
+            return "EKB's org chart has not been read yet" + (
+                f" ({org.error})" if org.error else "") + ". Showing all MRs."
+        if not account or not account.get("email"):
+            return ("Your account has no company e-mail, which is how radar finds you on "
+                    "the org chart: ask an admin to add it. Showing all MRs.")
+        if under:
+            return "That team is not below you on the org chart. Showing all MRs."
+        return "Nobody reports to you on EKB's org chart. Showing all MRs."
 
     def _remembered_view(request: Request) -> str | None:
         """The board's filter when the URL names none: this browser's last
@@ -1120,8 +1155,10 @@ def create_app(
         if cookie:
             return cookie
         team, mine = _who(request)
-        if team is not None and team.usernames:
+        if team is not None and _has_open_mrs(team.usernames):
             return MY_TEAM_VIEW
+        # a director's direct reports are managers who seldom open MRs: an empty
+        # "your team" is no place to land, so start on their own view (or all)
         return mine or None
 
     def context(view: str | None, request: Request | None = None) -> dict:
@@ -1144,6 +1181,8 @@ def create_app(
             },
         }
         data["me_gitlab"] = mine
+        data["team_notice"] = (_team_missing(request, under)
+                               if is_team and team is None else "")
         data["models"] = [{"id": m.id, "label": m.label} for m in config.models]
         data["chosen_model"] = _chosen_model(request) if request is not None else ""
         data["poll_interval_minutes"] = config.gitlab.poll_interval_minutes

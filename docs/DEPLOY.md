@@ -37,6 +37,23 @@ Everyone signs in (`auth.mode: password`); admins manage accounts under **Users*
    temporary password, shown once, which they replace at first sign-in. Give each their GitLab
    username: the board then opens on their own merge requests.
 
+## Optional: single sign-on, release tracking, EKB
+
+- **Single sign-on** (`auth.mode: oidc`): register one *Regular Web Application* in Auth0
+  (or any OpenID Connect provider) with the callback `https://<host>/oauth2/callback` and
+  the logout URL `https://<host>/`. Put its client secret in `~/.config/sso/oauth2-proxy.env`
+  as `OAUTH2_PROXY_CLIENT_SECRET=` (mode 600; `radar.service` loads it). In `auth.oidc` set
+  `issuer`, `client_id`, `redirect_uri` and `allowed_domains` (required while `auto_create`
+  is on). Give existing accounts their company e-mail on the Users page *before* people
+  sign in, so they land in their own account; a duplicate can be folded in with
+  **Merge into…**.
+- **Release tracking**: set `releases.project` and the Jira login in `~/.config/radar/env`.
+- **Managers and My team from EKB**: set `releases.ekb_url` (and `ekb_ca_file` for a private
+  certificate) and `EKB_MCP_TOKEN`. The board's **My team** needs each account's company
+  e-mail.
+- **Letting another service read releases**: put a random token (32+ characters) in
+  `RADAR_SERVICE_TOKENS`; it opens `GET /releases/data` and nothing else.
+
 ## Day to day
 
 - **Deploy**: `deploy/sync.sh` (HEAD) or `--dirty` (working tree); `status`; `logs`.

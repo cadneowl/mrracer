@@ -15,8 +15,10 @@ has seen exactly that username on a merge request — never a made-up one.
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from .config import Team
@@ -56,6 +58,45 @@ class MyTeam:
         return Team(name=self.label, members=self.usernames)
 
 
+@dataclass
+class _Index:
+    """The chart looked up by e-mail, name and manager: built once per chart read."""
+
+    by_email: dict[str, dict] = field(default_factory=dict)
+    by_name: dict[str, list[dict]] = field(default_factory=dict)
+    reports: dict[str, list[dict]] = field(default_factory=dict)  # manager name/email -> people
+
+
+_index_lock = threading.Lock()
+_index_cache: dict[str, Any] = {"of": None, "index": None, "known": None, "known_fold": {}}
+
+
+def _index(people: Sequence[dict]) -> _Index:
+    with _index_lock:
+        if _index_cache["of"] is people:
+            return _index_cache["index"]
+    idx = _Index()
+    for p in people:
+        if p.get("email"):
+            idx.by_email.setdefault(p["email"], p)
+        idx.by_name.setdefault(_fold(p.get("name", "")), []).append(p)
+        for key in {_fold(p.get("manager", "")), p.get("manager_email", "")} - {""}:
+            idx.reports.setdefault(key, []).append(p)
+    with _index_lock:
+        _index_cache["of"], _index_cache["index"] = people, idx
+    return idx
+
+
+def _known_folded(known: set[str]) -> dict[str, str]:
+    with _index_lock:
+        if _index_cache["known"] is known:
+            return _index_cache["known_fold"]
+    folded = {_fold(u): u for u in known}
+    with _index_lock:
+        _index_cache["known"], _index_cache["known_fold"] = known, folded
+    return folded
+
+
 def known_gitlab_users(db: Database) -> set[str]:
     """Every GitLab username radar has seen: MR authors, reviewers, event actors."""
     rows = db.conn.execute(
@@ -71,21 +112,21 @@ def _fold(text: str) -> str:
     return "".join(c for c in text if not unicodedata.combining(c)).casefold().strip()
 
 
-def find_person(people: list[dict], account: dict) -> dict | None:
+def find_person(people: Sequence[dict], account: dict) -> dict | None:
     """The chart's entry for a radar account, by its e-mail only: the one field a
     member cannot set themselves (the provider vouched for it, or an admin typed
     it). A display name or GitLab username would let anyone claim to be a manager."""
     email = _fold(account.get("email") or "")
     if not email:
         return None
-    return next((p for p in people if p.get("email") == email), None)
+    return _index(people).by_email.get(email)
 
 
 def gitlab_for(person: dict, known: set[str]) -> str:
     """A person's GitLab username: the chart's, else a guess radar has seen on GitLab."""
     if person.get("gitlab"):
         return str(person["gitlab"])
-    by_fold = {_fold(u): u for u in known}
+    by_fold = _known_folded(known)
     local = _fold((person.get("email") or "").split("@", 1)[0])
     if local and local in by_fold:
         return by_fold[local]
@@ -104,31 +145,40 @@ def person_key(p: dict) -> str:
     return p.get("email") or _fold(p.get("name", ""))
 
 
-def direct_reports(people: list[dict], boss: dict) -> list[dict]:
-    names = {_fold(boss.get("name", "")), boss.get("email", "")} - {""}
-    return [p for p in people if p is not boss
-            and (_fold(p.get("manager", "")) in names or p.get("manager_email") in names)]
+def direct_reports(people: Sequence[dict], boss: dict) -> list[dict]:
+    reports = _index(people).reports
+    out: dict[int, dict] = {}
+    for key in {_fold(boss.get("name", "")), boss.get("email", "")} - {""}:
+        for p in reports.get(key, ()):
+            if p is not boss:
+                out[id(p)] = p
+    return list(out.values())
 
 
-def _path(people: list[dict], top: dict, target: dict) -> list[dict] | None:
+def _manager_of(people: Sequence[dict], p: dict) -> dict | None:
+    idx = _index(people)
+    if p.get("manager_email") and p["manager_email"] in idx.by_email:
+        return idx.by_email[p["manager_email"]]
+    named = idx.by_name.get(_fold(p.get("manager", "")), [])
+    return named[0] if len(named) == 1 else None
+
+
+def _path(people: Sequence[dict], top: dict, target: dict) -> list[dict] | None:
     """The managers from ``top`` down to ``target`` (both included), or None if
-    ``target`` is not below ``top``."""
-    seen = {id(top)}
-    frontier: list[list[dict]] = [[top]]
-    while frontier:
-        nxt = []
-        for chain in frontier:
-            if chain[-1] is target:
-                return chain
-            for p in direct_reports(people, chain[-1]):
-                if id(p) not in seen:
-                    seen.add(id(p))
-                    nxt.append(chain + [p])
-        frontier = nxt
-    return None
+    ``target`` is not below ``top``: walks up from ``target``, so it costs the
+    depth of the chart, not its size."""
+    chain = [target]
+    seen = {id(target)}
+    while chain[-1] is not top:
+        boss = _manager_of(people, chain[-1])
+        if boss is None or id(boss) in seen:
+            return None
+        seen.add(id(boss))
+        chain.append(boss)
+    return list(reversed(chain))
 
 
-def resolve(people: list[dict], account: dict | None, known: set[str],
+def resolve(people: Sequence[dict], account: dict | None, known: set[str],
             as_of: str = "", under: str = "") -> MyTeam | None:
     """The direct reports of whoever is signed in — or, with ``under`` (a manager's
     e-mail or name), of a manager anywhere below them. None if they manage nobody,
@@ -141,8 +191,9 @@ def resolve(people: list[dict], account: dict | None, known: set[str],
     boss, path = me, []
     if under:
         want = _fold(under)
-        target = next((p for p in people if person_key(p) == want), None) or next(
-            (p for p in people if _fold(p.get("name", "")) == want), None)
+        idx = _index(people)
+        named = idx.by_name.get(want, [])
+        target = idx.by_email.get(want) or (named[0] if len(named) == 1 else None)
         chain = _path(people, me, target) if target is not None else None
         if not chain or len(chain) < 2:
             return None
@@ -160,7 +211,7 @@ def resolve(people: list[dict], account: dict | None, known: set[str],
                   subs=subs, as_of=as_of)
 
 
-def own_gitlab(people: list[dict], account: dict | None, known: set[str]) -> str:
+def own_gitlab(people: Sequence[dict], account: dict | None, known: set[str]) -> str:
     """The signed-in person's GitLab username: theirs if set, else found on the chart."""
     if not account:
         return ""

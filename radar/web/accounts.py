@@ -18,6 +18,7 @@ With it:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
 from collections.abc import Callable
@@ -121,6 +122,32 @@ def _same_origin(request: Request) -> bool:
     return urlsplit(origin).netloc in {host, request.url.netloc}
 
 
+def _direct_host(request: Request) -> bool:
+    """True when the browser addressed radar by an IP address, localhost, or a
+    one-word machine name. A DNS-rebinding page reaches radar under its own
+    public domain name (Origin and Host then agree, so the same-origin check
+    alone cannot tell), which always has a dot."""
+    host = request.headers.get("host", "").strip().lower()
+    if host.startswith("["):
+        name = host[1:].split("]", 1)[0]
+    else:
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    if name in ("localhost", "") or name.endswith(".localhost") or "." not in name:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def _hardening(response: Response) -> Response:
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    return response
+
+
 def _go_sign_in(request: Request, target: str, message: str, status: int) -> Response:
     if _wants_html(request):
         return RedirectResponse(target, status_code=303)
@@ -153,15 +180,16 @@ def install(
         request.state.csrf = sent or secrets.token_urlsafe(24)
         if not accounts:
             # One person's radar, no sign-in: still refuse another site's
-            # form posts (restart, settings, skill runs).
-            if request.method not in SAFE and not _same_origin(request):
-                return JSONResponse({"error": "refused: the request came from another site"},
-                                    status_code=403)
-            return await call_next(request)
-        response = await _guard(request, call_next)
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "same-origin")
+            # form posts (restart, settings, skill runs), and changes asked
+            # under a domain name, which is how a rebinding page arrives.
+            if request.method not in SAFE and not (_same_origin(request)
+                                                   and _direct_host(request)):
+                return JSONResponse(
+                    {"error": "refused: without sign-in, radar takes changes only from a page "
+                              "opened at localhost or an IP address (and from that page)"},
+                    status_code=403)
+            return _hardening(await call_next(request))
+        response = _hardening(await _guard(request, call_next))
         already = any(
             h.startswith(CSRF_COOKIE + "=") for h in response.headers.getlist("set-cookie")
         )
@@ -410,6 +438,7 @@ def install(
                 db, str(body.get("name") or ""), by=_me(request), admin=bool(body.get("admin")),
                 display_name=str(body.get("display_name") or ""),
                 gitlab_username=str(body.get("gitlab_username") or ""),
+                email=str(body.get("email") or ""),
             )
         return JSONResponse({"user": user, "password": password})
 

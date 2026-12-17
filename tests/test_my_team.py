@@ -171,3 +171,42 @@ def test_someone_without_reports_sees_no_team_pills(tmp_path):
     _sign_in(client, "kim")
     page = client.get("/").text
     assert "My team" not in page and "not the team" in page
+
+
+def test_a_manager_whose_reports_have_no_open_mrs_starts_on_their_own_view(tmp_path):
+    client = _app(tmp_path)
+    with Database(str(tmp_path / "t.db")) as db:
+        db.conn.execute("UPDATE mr_snapshots SET state = 'merged' WHERE author = 'tanaka'")
+        db.conn.commit()
+    _sign_in(client, "cad")
+    page = client.get("/").text
+    assert "Opened by your team" not in page and "My team · authored" in page
+
+
+def test_a_team_view_that_cannot_be_shown_says_why(tmp_path):
+    client = _app(tmp_path)
+    _sign_in(client, "kim")                       # manages nobody
+    assert "Nobody reports to you" in client.get("/?view=myteam:authored").text
+    _sign_in(client, "cad")
+    page = client.get("/?view=myteam:authored:olead%40example.com").text
+    assert "not below you" in page
+    with Database(str(tmp_path / "t.db")) as db:
+        db.conn.execute("UPDATE users SET email = '' WHERE name = 'cad'")
+        db.conn.commit()
+    assert "no company e-mail" in client.get("/?view=myteam:authored").text
+
+
+def test_a_large_chart_resolves_quickly():
+    import time
+    big = [{"name": f"P{i}", "email": f"p{i}@example.com", "manager": f"P{(i - 1) // 8}",
+            "manager_email": "", "gitlab": ""} for i in range(1, 5000)]
+    big.insert(0, {"name": "P0", "email": "p0@example.com", "manager": "", "manager_email": "",
+                   "gitlab": ""})
+    me = {"email": "p0@example.com"}
+    resolve(big, me, set())                       # builds the index once
+    started = time.perf_counter()
+    for _ in range(50):
+        deep = resolve(big, me, set(), under="p400@example.com")   # three levels down
+        assert deep.manager == "P400" and len(deep.path) == 3
+        assert resolve(big, me, set()).manager == "P0"
+    assert time.perf_counter() - started < 1.0

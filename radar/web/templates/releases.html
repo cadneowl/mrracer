@@ -9,10 +9,12 @@
 {% else %}
 <section class="card rel-off">
   <h2>Release tracking is off</h2>
-  <p>Name the Jira project and the releases to track under
-     {% if not request.state.accounts or (request.state.account and request.state.account.is_admin) %}<a href="/settings#releases">Settings → Releases</a>{% else %}Settings → Releases (an admin's job){% endif %},
-     then restart radar. Kick off and release dates come from the Jira version; feature freeze,
-     code freeze and internal release are entered there.</p>
+  <p>Name the Jira project under
+     {% if not request.state.accounts or (request.state.account and request.state.account.is_admin) %}<a href="/settings#releases">Settings → Releases</a>{% else %}Settings → Releases (an admin's job){% endif %}
+     and restart radar. radar then finds the project's releases in flight by itself, and reads
+     their milestones (kick off, feature freeze, code freeze, internal release, release) from each
+     Jira version's Phases. It needs the Jira login (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN);
+     managers come from EKB's org chart when releases.ekb_url and EKB_MCP_TOKEN are set.</p>
 </section>
 {% endif %}
 {% endblock %}

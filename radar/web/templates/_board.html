@@ -28,6 +28,7 @@
   {% endfor %}
 </section>
 
+{% if team_notice %}<p class="flash bad team-notice">{{ team_notice }}</p>{% endif %}
 {% set v = my_team.viewing if my_team else None %}
 {% if v and view.token.startswith('myteam:') %}
 <nav class="org-strip" aria-label="teams under you">

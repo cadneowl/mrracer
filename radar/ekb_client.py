@@ -185,7 +185,7 @@ class OrgDirectory:
         self._every = timedelta(hours=refresh_hours)
         self._lock = threading.Lock()
         self._map: dict[str, str] = {}
-        self._people: list[dict[str, str]] = []
+        self._people: tuple[dict[str, str], ...] = ()
         self._fetched: datetime | None = None
         self._tried: datetime | None = None
         self.error = ""
@@ -220,12 +220,13 @@ class OrgDirectory:
         self.as_of = as_of
         return out, list(people.values())
 
-    def people(self) -> list[dict[str, str]]:
+    def people(self) -> tuple[dict[str, str], ...]:
         """Everyone on the chart as last read: name, email, manager, gitlab, role.
         Never asks EKB itself (the release monitor keeps it fresh), so a page
-        request never waits on it."""
+        request never waits on it. The same tuple until the next read, so
+        callers can index it once (see my_team); treat it as read-only."""
         with self._lock:
-            return [dict(p) for p in self._people]
+            return self._people
 
     def managers(self, now: datetime | None = None) -> dict[str, str]:
         """casefolded name or email -> manager's name ('' for the top of the chart)."""
@@ -248,5 +249,5 @@ class OrgDirectory:
                 self.error = str(exc)
                 return dict(self._map)
         with self._lock:
-            self._map, self._people, self._fetched, self.error = got, people, now, ""
+            self._map, self._people, self._fetched, self.error = got, tuple(people), now, ""
             return dict(self._map)

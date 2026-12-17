@@ -231,6 +231,7 @@ def add(
     display_name: str = "",
     gitlab_username: str = "",
     password: str | None = None,
+    email: str = "",
 ) -> tuple[dict[str, Any], str]:
     """(user, password). Without a password one is made up and must be changed
     at first sign-in; with one (the CLI, for the first admin) it is kept."""
@@ -238,6 +239,7 @@ def add(
     if _raw(db, name) is not None:
         raise AccountError(f"{name} already has an account")
     gitlab_username = check_gitlab(gitlab_username)
+    email = check_email(db, name, email)
     chosen = password is not None
     if chosen:
         check_password_rules(name, password)  # type: ignore[arg-type]
@@ -246,8 +248,8 @@ def add(
     _exec(
         db,
         "INSERT INTO users (name, display_name, gitlab_username, password_hash, is_admin, "
-        "disabled, must_change_password, created_by, created_at, password_changed_at) "
-        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+        "disabled, must_change_password, created_by, created_at, password_changed_at, email) "
+        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
         (
             name,
             (display_name or "").strip()[:80],
@@ -258,6 +260,7 @@ def add(
             by,
             now,
             now if chosen else None,
+            email,
         ),
     )
     audit(db, by or "(command line)", "user.add", {"name": name, "admin": bool(admin)})
@@ -330,7 +333,9 @@ def sso_sign_in(
         changes["email"] = email
     if display_name and not row.get("display_name"):
         changes["display_name"] = display_name.strip()[:80]
-    if make_admin and not row["is_admin"]:
+    # auth.oidc.admins grants admin when the account is first tied to this
+    # sign-in, not at every sign-in, so a demotion on the Users page sticks
+    if make_admin and not row["is_admin"] and not row.get("sso_subject"):
         changes["is_admin"] = 1
         audit(db, row["name"], "user.admin", {"name": row["name"], "admin": True,
                                               "via": "auth.oidc.admins"})

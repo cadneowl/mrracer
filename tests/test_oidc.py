@@ -112,7 +112,12 @@ def test_config_needs_issuer_and_client():
         _parse_auth({"mode": "oidc"})
     with pytest.raises(ConfigError, match="https"):
         _parse_auth({"mode": "oidc", "oidc": {"issuer": "http://x.example", "client_id": "c"}})
+    with pytest.raises(ConfigError, match="allowed_domains"):   # open sign-up for anyone
+        _parse_auth({"mode": "oidc", "oidc": {"issuer": "https://x.example", "client_id": "c"}})
+    assert not _parse_auth({"mode": "oidc", "oidc": {
+        "issuer": "https://x.example", "client_id": "c", "auto_create": False}}).oidc.auto_create
     a = _parse_auth({"mode": "oidc", "oidc": {"issuer": "https://x.example", "client_id": "c",
+                                              "allowed_domains": ["x.com"],
                                               "admins": ["Boss@X.com"]}})
     assert a.accounts and a.oidc.issuer == "https://x.example/" and a.oidc.admins == ("boss@x.com",)
 
@@ -328,8 +333,11 @@ def test_a_sign_in_link_from_someone_else_does_not_sign_you_in(tmp_path, monkeyp
 
 def test_an_email_nobody_vouched_for_is_refused_unless_the_domain_is_trusted(
         tmp_path, monkeypatch):
-    untrusted = OIDC_YAML.replace("    allowed_domains: [example.com]\n", "")
-    client, fake, _ = _app(tmp_path, monkeypatch, untrusted)
+    untrusted = OIDC_YAML.replace("    allowed_domains: [example.com]\n",
+                                  "    auto_create: false\n")
+    client, fake, db_path = _app(tmp_path, monkeypatch, untrusted)
+    with Database(db_path) as d:
+        usersvc.set_profile(d, "cad", email="ann.dev@example.com")
     del fake.who["email_verified"]
     assert _sign_in(client, fake).status_code == 403
     (tmp_path / "t").mkdir()
@@ -395,7 +403,31 @@ def test_a_sign_in_starts_on_the_registered_host(tmp_path, monkeypatch):
 
 
 def test_email_verified_may_come_as_a_string(tmp_path, monkeypatch):
-    untrusted = OIDC_YAML.replace("    allowed_domains: [example.com]\n", "")
-    client, fake, _ = _app(tmp_path, monkeypatch, untrusted)
+    untrusted = OIDC_YAML.replace("    allowed_domains: [example.com]\n",
+                                  "    auto_create: false\n")
+    client, fake, db_path = _app(tmp_path, monkeypatch, untrusted)
+    with Database(db_path) as d:
+        usersvc.set_profile(d, "cad", email="ann.dev@example.com")
     fake.who["email_verified"] = "true"
     assert _sign_in(client, fake).status_code == 303
+
+
+def test_a_demoted_config_admin_stays_demoted(tmp_path, monkeypatch):
+    client, fake, db_path = _app(tmp_path, monkeypatch)
+    fake.who = {"sub": "auth0|9", "email": "boss@example.com", "email_verified": True}
+    _sign_in(client, fake)
+    with Database(db_path) as d:
+        name = next(u["name"] for u in usersvc.list_(d) if u["email"] == "boss@example.com")
+        assert usersvc.get(d, name)["is_admin"]
+        usersvc.set_admin(d, name, False, by="cad")
+    again = TestClient(client.app, base_url="https://radar.example")
+    _sign_in(again, fake)
+    with Database(db_path) as d:
+        assert not usersvc.get(d, name)["is_admin"]
+
+
+def test_an_sso_account_is_not_offered_a_password_form(tmp_path, monkeypatch):
+    client, fake, _ = _app(tmp_path, monkeypatch)
+    _sign_in(client, fake)
+    page = client.get("/account/password").text
+    assert "no radar password" in page and 'name="current"' not in page

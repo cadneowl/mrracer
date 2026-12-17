@@ -36,7 +36,7 @@ command line.
 instead: the authorization code flow with PKCE, the ID token checked against the tenant's keys.
 A first sign-in makes a member account from the verified e-mail; addresses under
 `auth.oidc.admins` become admins; `allowed_domains` keeps out anyone else. Register radar in
-Auth0 as a Regular Web Application (callback `https://<host>/auth/callback`, logout URL
+Auth0 as a Regular Web Application (callback `https://<host>/oauth2/callback`, logout URL
 `https://<host>/login`) and put its secret in `RADAR_OIDC_CLIENT_SECRET`. radar passwords keep
 working beside it (`password_login: false` turns them off).
 
@@ -363,8 +363,9 @@ open MRs, compliance from resolved obligations); waived obligations are excluded
 
 The **VIEW** bar filters the board. The chosen filter is remembered in a
 `radar_view` cookie, so the board returns to it on your next visit and across
-the 60s auto-refresh; **All MRs** clears it. There is **no login** — the board
-holds no private data, so the cookie stores a display preference, not identity.
+the 60s auto-refresh; **All MRs** clears it. Without accounts (`auth.mode: none`)
+the cookie stores a display preference, not identity; signed in, the board
+starts on your own view (or your team's, below) until you pick another.
 
 - **Personal** — click any reviewer (a name chip on the board, an author name,
   or a pill) to see two lists (`/?view=<username>`):
@@ -383,6 +384,23 @@ holds no private data, so the cookie stores a display preference, not identity.
     - name: backend
       members: [dan, maya, ophira]
   ```
+
+  These are the hand-kept fallback; with EKB's org chart, managers need none.
+- **My team** (from EKB's org chart, nothing to configure) — when the person
+  signed in has direct reports on the chart, they get **My team · authored /
+  to review** pills, and the board starts there when their reports have open
+  MRs. A **Team:** line under the pills walks the hierarchy: the managers
+  reporting to you are one click away, then theirs, and so on
+  (`/?view=myteam:<authored|review>[:<manager e-mail>]`); only teams below you
+  open. It needs:
+  - `releases.ekb_url` and `EKB_MCP_TOKEN` (the chart is read with the release
+    tracking, every `releases.org_refresh_hours`);
+  - a **company e-mail** on each account — set by single sign-on, or by an
+    admin on the Users page (members cannot set it, so nobody can claim to be
+    someone else's manager);
+  - GitLab usernames come from the chart when EKB knows them, else from a
+    guess radar has seen on a merge request; people with neither are listed
+    on the pill's tooltip as "no GitLab account found".
 
 ### Launch an AI code review from the board
 

@@ -89,6 +89,7 @@
         name: f.get("name"),
         display_name: f.get("display_name"),
         gitlab_username: f.get("gitlab_username"),
+        email: f.get("email"),
         admin: f.get("admin") === "on",
       });
       form.reset();

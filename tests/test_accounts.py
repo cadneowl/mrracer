@@ -318,3 +318,30 @@ def test_an_expired_session_signs_back_in_to_the_board_not_a_fragment(tmp_path):
     resp = client.get("/partials/board", headers={
         "hx-request": "true", "hx-current-url": "http://testserver/releases"})
     assert resp.headers["hx-redirect"] == "/login?next=%2Freleases"
+
+
+def test_without_accounts_a_rebinding_page_cannot_change_anything(config, tmp_path):
+    """DNS rebinding: evil.example resolves to 127.0.0.1, so its page's requests
+    carry Origin and Host both evil.example — same-origin, yet another site."""
+    db_path = tmp_path / "plain.db"
+    Database(db_path).close()
+    client = TestClient(create_app(config, str(db_path)))
+    evil = {"host": "evil.example:8000", "origin": "http://evil.example:8000"}
+    assert client.post("/model?model=", headers=evil).status_code == 403
+    assert client.post("/settings/restart", headers=evil).status_code == 403
+    for host in ("127.0.0.1:8000", "localhost:8000", "[::1]:8000", "mybox:8000"):
+        mine = {"host": host, "origin": f"http://{host}"}
+        assert client.post("/model?model=", headers=mine).status_code == 204, host
+    page = client.get("/settings")
+    assert page.headers["x-frame-options"] == "DENY"     # no framing without accounts either
+
+
+def test_a_new_account_can_get_its_company_email(tmp_path):
+    client, db_path = _app(tmp_path)
+    _sign_in(client, "admin")
+    resp = client.post("/admin/users", json={"name": "zoe", "email": "Zoe@Example.com"},
+                       headers=_headers(client))
+    assert resp.status_code == 200 and resp.json()["user"]["email"] == "zoe@example.com"
+    dup = client.post("/admin/users", json={"name": "zed", "email": "zoe@example.com"},
+                      headers=_headers(client))
+    assert dup.status_code == 400
