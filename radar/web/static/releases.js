@@ -441,10 +441,13 @@
         t.days !== null ? el("span", { class: "rel-days" + (t.stuck ? " stuck" : ""),
                                        title: "days since it last changed stage" }, `${t.days}d`) : null),
       el("div", { class: "rel-card-sum" }, t.summary),
+      t.worker ? el("div", { class: "rel-card-via rel-hint",
+                             title: "Filed under the ticket's engineer: its assignee is not an engineer on the org chart" },
+                    `Assignee ${t.assignee} · ${t.worker === t.owner ? "Owner" : "Engineering Contact"} ${t.worker}`) : null,
       t.parent ? el("div", { class: "rel-card-parent", title: t.parent_summary }, "↳ " + t.parent + (t.parent_summary ? " · " + t.parent_summary : "")) : null,
       el("div", { class: "rel-card-foot" },
         el("span", { class: "rel-status" }, t.status),
-        qaView ? el("span", { class: "rel-who" }, "dev: " + t.assignee)
+        qaView ? el("span", { class: "rel-who" }, "dev: " + (t.worker || t.assignee))
                : (t.stage === "verify" ? el("span", { class: "rel-who qa" + (t.qa ? "" : " unset") },
                                             "QA: " + (t.qa || "not set")) : null),
         t.prd ? el("span", { class: "rel-prd-chip rel-prd-chip-" + t.prd,
@@ -527,15 +530,128 @@
     return out;
   }
 
+  // ----------------------------------------------------------------- legend
+  // "How to read this": drawn with the same ring() and prdBeads() as the
+  // timeline, so every example looks exactly like the real thing.
+  const riskHsl = (r) => `hsl(${Math.round(135 * (1 - Math.max(0, Math.min(1, r))))}, 72%, 50%)`;
+  function sample(name, initials, stats, risk, reasons) {
+    const total = STAGES.reduce((n, st) => n + (stats[st] || 0), 0);
+    const w = { todo: 0, dev: 0.35, verify: 0.75, done: 1 };
+    const completion = STAGES.reduce((c, st) => c + w[st] * (stats[st] || 0), 0) / total;
+    return { name, initials, stats, total, completion, risk, colour: riskHsl(risk), reasons, stuck: 0, no_mr: 0 };
+  }
+  function marker(svg, x, y, n) {
+    svg.append(s("circle", { cx: x, cy: y, r: 8.5, class: "rel-key-badge" }));
+    svg.append(s("text", { x, y: y + 3.6, class: "rel-key-badge-t" }, String(n)));
+  }
+  function pointer(svg, x1, y1, x2, y2, n) {
+    svg.append(s("line", { x1, y1, x2, y2, class: "rel-key-lead" }));
+    svg.append(s("circle", { cx: x1, cy: y1, r: 2.2, class: "rel-key-tip" }));
+    marker(svg, x2, y2, n);
+  }
+
+  function anatomy() {
+    const svg = s("svg", { viewBox: "0 0 300 230", class: "rel-key-svg", role: "img",
+                           "aria-label": "An example ring with its parts numbered" });
+    const cx = 128, cy = 128, r = 52;
+    const g = sample("Example manager", "AB", { todo: 3, dev: 4, verify: 2, done: 1 }, 0.62,
+                     ["to do near feature freeze"]);
+    svg.append(ring(cx, cy, r, g, { width: 12 }));
+    svg.append(prdBeads(cx, cy, r + 26, [
+      { key: "EPIC-1", summary: "an epic", prd: "signed", status: "In Progress", files: [] },
+      { key: "EPIC-2", summary: "an epic", prd: "uploaded", status: "Backlog", files: [] },
+      { key: "EPIC-3", summary: "an epic", prd: "missing", status: "Backlog", files: [] }], 1));
+    const at = (turn, rad) => [cx + rad * Math.cos(2 * Math.PI * turn - Math.PI / 2),
+                               cy + rad * Math.sin(2 * Math.PI * turn - Math.PI / 2)];
+    let [x, y] = at(g.completion / 2, r);          pointer(svg, x, y, 262, 52, 1);   // the arc
+    [x, y] = at(g.completion * 0.9, r);            pointer(svg, x, y, 262, 128, 2);  // its colour
+    [x, y] = at(0.8, r - 13.5);                    pointer(svg, x, y, 24, 92, 3);    // thin inner ring
+    [x, y] = at(0.62, r + 10);                     pointer(svg, x, y, 30, 210, 4);   // glow
+    pointer(svg, cx + 29, cy - 72, 262, 14, 5);                                      // the dots
+    pointer(svg, cx + 6, cy + 8, 262, 210, 6);                                       // the face
+    return svg;
+  }
+
+  function keyItem(n, title, ...body) {
+    return el("li", {}, el("span", { class: "rel-key-num" }, String(n)),
+      el("div", {}, el("b", {}, title), " ", ...body));
+  }
+
+  function riskScale() {
+    const examples = [
+      ["On track", 0.1, { todo: 1, dev: 3, verify: 3, done: 3 }, "work moving, ahead of the calendar"],
+      ["Watch", 0.35, { todo: 3, dev: 4, verify: 2, done: 1 }, "a little behind; keep an eye on it"],
+      ["At risk", 0.62, { todo: 6, dev: 3, verify: 1, done: 0 }, "much not started as freeze nears"],
+      ["Critical", 0.92, { todo: 9, dev: 1, verify: 0, done: 0 }, "freeze is close and work has not begun"],
+    ];
+    return el("div", { class: "rel-key-risk" },
+      el("div", { class: "rel-key-gradient" }),
+      el("div", { class: "rel-key-ticks" }, examples.map(([w]) => el("span", {}, w))),
+      el("div", { class: "rel-key-examples" }, examples.map(([word, risk, stats, why]) => {
+        const svg = s("svg", { viewBox: "0 0 64 64", class: "rel-key-mini" });
+        svg.append(ring(32, 32, 20, sample(word, "", stats, risk, [why]), { width: 6, small: true }));
+        return el("figure", {}, svg,
+          el("figcaption", {}, el("b", { style: `color:${riskHsl(risk)}` }, word), el("br"), why));
+      })));
+  }
+
+  let legendOpen = localStorage.getItem("radar.releases.legend") !== "closed";
   function legend() {
-    return el("div", { class: "rel-explain" },
-      el("span", {}, el("b", {}, "Rings"), " — managers, all on Today: one calendar for everybody."),
-      el("span", {}, el("b", {}, "Arc"), " — completion. ", el("b", {}, "Colour"), " — risk: green on track → red critical."),
-      el("span", {}, el("b", {}, "Inner ring"), " — ",
-        STAGES.map((st) => el("span", { class: "rel-legend-item" }, el("i", { class: "rel-dot rel-bar-" + st }), STAGE_LABEL[st]))),
-      el("span", {}, el("b", {}, "Beads"), " — a person's epics: ",
-        ["signed", "uploaded", "missing"].map((k) => el("span", { class: "rel-legend-item" },
-          el("i", { class: "rel-dot rel-prd-dot-" + k }), { signed: "PRD signed off", uploaded: "PRD uploaded", missing: "no PRD" }[k]))));
+    const toggle = () => {
+      legendOpen = !legendOpen;
+      localStorage.setItem("radar.releases.legend", legendOpen ? "open" : "closed");
+      render();
+    };
+    const head = el("button", { type: "button", class: "rel-key-toggle", onclick: toggle,
+                                "aria-expanded": legendOpen ? "true" : "false" },
+      el("span", { class: "rel-caret" + (legendOpen ? " open" : "") }, "▸"),
+      " How to read the circles",
+      legendOpen ? null : el("span", { class: "rel-hint" },
+        "  · arc = delivered · colour = risk · thin ring = stages · dots = PRDs"));
+    if (!legendOpen) return el("div", { class: "rel-key closed" }, head);
+
+    const stageKey = STAGES.map((st) => el("span", { class: "rel-legend-item" },
+      el("i", { class: "rel-dot rel-bar-" + st }), STAGE_LABEL[st]));
+    const prdKey = ["signed", "uploaded", "missing"].map((k) => el("span", { class: "rel-legend-item" },
+      el("i", { class: "rel-dot rel-prd-dot-" + k }),
+      { signed: "PRD signed off", uploaded: "PRD uploaded, not signed", missing: "no PRD yet" }[k]));
+
+    return el("div", { class: "rel-key" }, head,
+      el("div", { class: "rel-key-grid" },
+        el("section", { class: "rel-key-col" },
+          el("h4", {}, "Every circle is a manager or a person"),
+          el("div", { class: "rel-key-anatomy" }, anatomy(),
+            el("ol", { class: "rel-key-list" },
+              keyItem(1, "The thick arc: how much is delivered.",
+                "It grows clockwise from the top. A ticket counts 0% to do, 35% in progress, 75% with QA, 100% done; a full circle is everything done, and nothing delivered yet leaves just a dot at the top."),
+              keyItem(2, "Its colour: the risk.",
+                "Green is on track; yellow, orange and red mean more and more trouble (scale on the right)."),
+              keyItem(3, "The thin inner ring: where the tickets are.",
+                "Split by stage, in the same colours as the counts beside each name: ", stageKey),
+              keyItem(4, "A pulsing glow: at risk or critical.",
+                "Look at these first."),
+              keyItem(5, "Dots above a person: their epics.",
+                "One dot per epic; hover for the PRD file and status, click to open it in Jira: ", prdKey),
+              keyItem(6, "Initials: who.",
+                "The big circle on the Today line is a manager. Click it to fan out their people as small circles. Click a person for their tickets.")))),
+        el("section", { class: "rel-key-col" },
+          el("h4", {}, "Colour is risk"),
+          riskScale(),
+          el("p", { class: "rel-key-p" },
+            "Risk goes up when a freeze date is close and tickets are still to do or not yet with QA, when ",
+            "less is delivered than the calendar says should be, and when tickets are ",
+            el("b", { class: "rel-t-stuck" }, "stuck"),
+            " (in progress or with QA, no change for 10+ days). Hover any circle to see its reasons."),
+          el("h4", {}, "The rest of the picture"),
+          el("ul", { class: "rel-key-rest" },
+            el("li", {}, el("i", { class: "rel-key-today" }), "Dashed blue line: ", el("b", {}, "Today"),
+              ". All managers hang on it: one release calendar for everybody, with milestones along the top."),
+            el("li", {}, el("i", { class: "rel-key-spoke" }), "The curve to each person is coloured by ",
+              el("b", {}, "their"), " risk."),
+            el("li", {}, el("b", {}, "31%"), " beside a manager: their team's share delivered."),
+            el("li", {}, el("span", { class: "rel-key-bar" }, STAGES.map((st) => el("i", { class: "rel-bar-" + st }))),
+              "The bar under a manager's name: their tickets by stage, like the thin ring."),
+            el("li", {}, el("b", {}, "Not mapped"), ": tickets whose person has no manager on the org chart.")))));
   }
 
   function render(scroll) {
@@ -564,7 +680,8 @@
       qaStrip(rel),
       board(rel),
       el("div", { class: "rel-foot rel-hint" },
-        data.checked_at ? `Read from Jira ${new Date(data.checked_at).toLocaleTimeString()} · every ${data.poll_minutes} min` : "",
+        data.checked_at ? `Read from Jira ${new Date(data.checked_at).toLocaleTimeString()} · every ${data.poll_minutes} min ` : "",
+        refreshButton(),
         data.org && data.org.source === "ekb" && data.org.as_of ? ` · org chart from EKB, as of ${String(data.org.as_of).slice(0, 10)}` : ""),
     ].filter(Boolean));
     if (scroll) {
@@ -578,7 +695,27 @@
     }
   }
 
+  let refreshing = false, refreshError = "";
+  function refreshButton() {
+    return el("button", { type: "button", class: "rel-refresh", disabled: refreshing ? "" : null,
+                          title: "Read Jira again now, after a change there",
+                          onclick: refreshNow },
+      refreshing ? "Reading Jira…" : (refreshError ? "Refresh failed: try again" : "↻ Refresh from Jira"));
+  }
+
+  async function refreshNow() {
+    refreshing = true; refreshError = ""; render();
+    try {
+      const csrf = (document.querySelector('meta[name="csrf-token"]') || {}).content || "";
+      const r = await fetch("/releases/refresh", {
+        method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrf } });
+      if (r.ok) data = await r.json(); else refreshError = String(r.status);
+    } catch (e) { refreshError = String(e); }
+    refreshing = false; render();
+  }
+
   async function reload() {
+    if (refreshing) return;
     try {
       const r = await fetch("/releases/data", { headers: { Accept: "application/json" } });
       if (r.ok) { data = await r.json(); render(); }

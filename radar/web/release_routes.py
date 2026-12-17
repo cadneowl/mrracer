@@ -60,7 +60,7 @@ def install(
         today = _today()
         releases = [
             release_view(cfg, pinned.get(r.name) or ReleaseVersion(name=r.name), r, today, mrs,
-                         browse, org=snap.org)
+                         browse, org=snap.org, roles=snap.roles)
             for r in (snap.releases if snap else ())
         ]
         if snap is None:
@@ -114,5 +114,15 @@ def install(
             if not payload["releases"]:
                 raise HTTPException(status_code=404, detail=f"radar does not track {release}")
         return JSONResponse(payload)
+
+    @router.post("/releases/refresh")
+    def releases_refresh() -> JSONResponse:
+        """Read Jira again now (after an edit there), then answer like /releases/data.
+        Runs in the thread pool; the page waits on it for the few seconds a pass takes."""
+        _need_enabled()
+        if monitor is None:
+            raise HTTPException(status_code=409, detail="Jira is not configured")
+        monitor.refresh_now()
+        return JSONResponse(_payload())
 
     app.include_router(router)

@@ -872,7 +872,7 @@ body.page .page-body:has(.rel) { max-width: 1360px; }
 .rel-t-dev { fill: var(--st-dev); }
 .rel-t-verify { fill: var(--st-verify); }
 .rel-t-done { fill: var(--st-done); }
-.rel-t-stuck { fill: var(--red); }
+.rel-t-stuck { fill: var(--red); color: var(--red); }
 .rel-leader { stroke: var(--line); stroke-width: 1; stroke-dasharray: 1 4; }
 .rel-ring-pct.end { text-anchor: end; }
 .rel-ms-unset { fill: var(--amber); font-size: 11px; text-anchor: end; }
@@ -917,3 +917,58 @@ body.page .page-body:has(.rel) { max-width: 1360px; }
 .rel-card.linked { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; }
 .rel-ms.linked text { font-weight: 700; fill: var(--accent, #3b82f6); }
 .rel-ms.linked circle, .rel-ms.linked path { stroke: var(--accent, #3b82f6); stroke-width: 2.5; }
+.rel-refresh { margin-left: 10px; font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px;
+               border: 1px solid var(--line); background: var(--panel-2); color: inherit; cursor: pointer; }
+.rel-refresh:hover:not([disabled]) { border-color: var(--blue); }
+.rel-refresh[disabled] { opacity: .6; cursor: progress; }
+.rel-card-via { font-size: 11.5px; margin-top: 3px; }
+
+/* "How to read the circles" */
+.rel-key { margin: 10px 14px 4px; border: 1px solid var(--line); border-radius: 10px;
+           background: linear-gradient(180deg, var(--panel-2), var(--panel)); }
+.rel-key.closed { background: transparent; }
+.rel-key-toggle { all: unset; cursor: pointer; display: block; padding: 9px 14px; font-weight: 600;
+                  font-size: 13px; color: var(--text); }
+.rel-key-toggle .rel-hint { font-weight: 400; font-size: 12px; }
+.rel-key-toggle:focus-visible { outline: 2px solid var(--blue); border-radius: 8px; }
+.rel-key-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 8px 28px;
+                padding: 2px 16px 16px; }
+@media (max-width: 1100px) { .rel-key-grid { grid-template-columns: 1fr; } }
+.rel-key-col h4 { margin: 8px 0 8px; font-size: 12px; letter-spacing: .06em; text-transform: uppercase;
+                  color: var(--muted); font-weight: 600; }
+.rel-key-anatomy { display: flex; gap: 14px; align-items: flex-start; }
+.rel-key-svg { width: 340px; flex: none; overflow: visible; }
+.rel-key-svg .rel-ring { cursor: default; }
+.rel-key-badge { fill: var(--blue); }
+.rel-key-badge-t { fill: #fff; font-size: 10px; font-weight: 700; text-anchor: middle; }
+.rel-key-lead { stroke: var(--text); stroke-opacity: .45; stroke-width: 1; stroke-dasharray: 2 2; }
+.rel-key-tip { fill: var(--text); }
+.rel-key-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; font-size: 12.5px;
+                line-height: 1.4; color: var(--muted); }
+.rel-key-list li { display: flex; gap: 9px; }
+.rel-key-list b { color: var(--text); }
+.rel-key-list .rel-legend-item { margin-right: 10px; white-space: nowrap; }
+.rel-key-num { flex: none; width: 17px; height: 17px; border-radius: 50%; background: var(--blue);
+               color: #fff; font-size: 10.5px; font-weight: 700; display: grid; place-items: center;
+               margin-top: 1px; }
+.rel-key-gradient { height: 10px; border-radius: 5px;
+                    background: linear-gradient(90deg, hsl(135,72%,50%), hsl(101,72%,50%), hsl(68,72%,50%),
+                                                hsl(34,72%,50%), hsl(0,72%,50%)); }
+.rel-key-ticks { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted);
+                 margin: 3px 0 8px; }
+.rel-key-examples { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.rel-key-examples figure { margin: 0; text-align: center; font-size: 11.5px; color: var(--muted);
+                           line-height: 1.3; }
+.rel-key-mini { width: 78px; height: 78px; overflow: visible; }
+.rel-key-p { font-size: 12.5px; line-height: 1.45; color: var(--muted); margin: 10px 0 2px; }
+.rel-key-p b { color: var(--text); }
+.rel-key-rest { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 12.5px;
+                color: var(--muted); }
+.rel-key-rest b { color: var(--text); }
+.rel-key-today { display: inline-block; width: 0; height: 13px; border-left: 2px dashed var(--blue);
+                 margin: 0 9px -2px 4px; }
+.rel-key-spoke { display: inline-block; width: 22px; height: 10px; margin: 0 7px -1px 0;
+                 border-top: 2px solid hsl(68,72%,50%); border-radius: 50% 50% 0 0; }
+.rel-key-bar { display: inline-flex; width: 44px; height: 6px; border-radius: 3px; overflow: hidden;
+               margin: 0 7px 1px 0; vertical-align: middle; }
+.rel-key-bar i { flex: 1; }

@@ -6,13 +6,14 @@ from datetime import date
 import pytest
 from fastapi.testclient import TestClient
 
-from radar.config import ConfigError, _parse_releases, load_config
+from radar.config import ConfigError, ReleasesConfig, ReleaseVersion, _parse_releases, load_config
 from radar.db import Database
 from radar.jira_client import JiraClient, JiraError
 from radar.releases import (
     NO_MANAGER,
     ReleaseData,
     ReleaseMonitor,
+    Ticket,
     _Tally,
     health,
     initials,
@@ -393,6 +394,10 @@ def test_page_and_data_with_a_monitor(tmp_path):
     tickets = {t["key"]: t for d in rel["managers"][0]["devs"] for t in d["tickets"]}
     assert tickets["HUB-1"]["mrs"][0]["url"] == "https://g/7"
     assert rel["qa"][0]["name"] == "Quinn QA"
+    # after an edit in Jira, the page's button reads it again at once
+    client_jira.issues.append(issue("HUB-3", "To Do"))
+    again = client.post("/releases/refresh", headers={"origin": "http://testserver"}).json()
+    assert again["releases"][0]["overall"]["total"] == 3
 
 
 def test_without_jira_login_the_page_says_what_to_set(tmp_path):
@@ -852,3 +857,73 @@ def test_an_ekb_answer_of_the_wrong_shape_backs_off_like_a_failure():
     fake = FakeEkb({"dev": ["not a person entry"]})
     org = OrgDirectory(EkbClient("https://ekb/mcp", "tok", poster=fake))
     assert org.managers() == {} and org.error
+
+
+def _owned_epic(key, assignee="", owner="", contact="", stage="todo"):
+    return Ticket(key=key, summary="s", issue_type="Epic", status="Backlog", stage=stage,
+                  assignee=assignee, qa_owner="", team="", since=None,
+                  owner=owner, eng_contact=contact)
+
+
+def test_an_epic_assigned_to_an_executive_goes_to_its_engineer():
+    from radar.releases import release_view, worker_of
+    org = {"kim dev": "Lee Lead", "lee lead": "Vee Pee", "pat pm": "Pro Duct", "vee pee": ""}
+    roles = {"kim dev": "dev", "lee lead": "manager", "pat pm": "other", "vee pee": "manager"}
+    mgr = lambda p: org.get(p.casefold(), "")  # noqa: E731
+    # the top of the chart has no manager: Owner (the engineer) before the contact
+    assert worker_of(_owned_epic("A-1", "Vee Pee", "Kim Dev", "Lee Lead"), mgr, roles) == "Kim Dev"
+    # a product manager as assignee and Owner: the Engineering Contact
+    assert worker_of(_owned_epic("A-2", "Pat PM", "Pat PM", "Lee Lead"), mgr, roles) == "Lee Lead"
+    # an engineer assignee keeps it; nobody better leaves it with the assignee
+    assert worker_of(_owned_epic("A-3", "Kim Dev", "", "Lee Lead"), mgr, roles) == "Kim Dev"
+    assert worker_of(_owned_epic("A-4", "Pat PM"), mgr, roles) == "Pat PM"
+    assert worker_of(_owned_epic("A-5", "", "", "Lee Lead"), mgr, roles) == "Lee Lead"
+    data = ReleaseData(name="1.0.0", tickets=(_owned_epic("A-1", "Vee Pee", "Kim Dev", "Lee Lead"),
+                                              _owned_epic("A-6", "Kim Dev")))
+    view = release_view(ReleasesConfig(project="P"), ReleaseVersion(name="1.0.0"), data,
+                        date(2026, 1, 1), org=org, roles=roles)
+    ring = next(m for m in view["managers"] if m["name"] == "Lee Lead")
+    cards = {t["key"]: t for d in ring["devs"] for t in d["tickets"]}
+    assert set(cards) == {"A-1", "A-6"}
+    assert cards["A-1"]["worker"] == "Kim Dev" and cards["A-1"]["assignee"] == "Vee Pee"
+    assert cards["A-6"]["worker"] == ""
+    assert not view["unmapped_people"]
+
+
+def test_owner_and_engineering_contact_are_read_from_jira():
+    from radar.releases import issue_fields, ticket_from_issue
+    cfg = ReleasesConfig(project="P")
+    assert {"customfield_10157", "customfield_10183"} <= set(issue_fields(cfg))
+    t = ticket_from_issue({"key": "P-1", "fields": {
+        "issuetype": {"name": "Epic"}, "status": {"name": "Backlog"},
+        "assignee": {"displayName": "Vee Pee"},
+        "customfield_10157": {"displayName": "Kim Dev"},
+        "customfield_10183": {"displayName": "Lee Lead"}}}, cfg)
+    assert (t.owner, t.eng_contact) == ("Kim Dev", "Lee Lead")
+
+
+def test_refresh_now_runs_one_pass_for_many_clicks():
+    import threading
+
+    from radar.releases import ReleaseMonitor
+    calls, gate = [], threading.Event()
+
+    class Slow:
+        def project_versions(self, project):
+            calls.append(1)
+            gate.wait(5)
+            return []
+
+    mon = ReleaseMonitor(ReleasesConfig(project="P"), Slow())
+    first = threading.Thread(target=mon.refresh)
+    first.start()
+    while not calls:
+        pass
+    clicks = [threading.Thread(target=mon.refresh_now) for _ in range(3)]
+    for c in clicks:
+        c.start()
+    gate.set()
+    for th in [first, *clicks]:
+        th.join(5)
+    assert len(calls) == 2   # the pass under way, then one more for all three clicks
+    assert mon.snapshot().checked_at is not None

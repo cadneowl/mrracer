@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -78,6 +79,8 @@ class Ticket:
     # the epic, not signed off yet) or "missing"; and the PRD files found
     prd: str = ""
     prd_files: tuple[str, ...] = ()
+    owner: str = ""        # Jira's Owner and Engineering Contact: who works on it
+    eng_contact: str = ""  # when the assignee is not an engineer (see worker_of)
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,8 @@ class ReleasesSnapshot:
     error: str = ""
     # person (casefolded name or email) -> manager, from EKB's org chart
     org: dict = field(default_factory=dict)
+    # person (casefolded name or email) -> role on the chart: dev, sdet, manager, other
+    roles: dict = field(default_factory=dict)
     org_error: str = ""
     org_as_of: str = ""
 
@@ -148,6 +153,7 @@ def issue_fields(cfg: ReleasesConfig) -> list[str]:
     return [
         "summary", "issuetype", "status", "assignee", "parent", "priority",
         "statuscategorychangedate", "attachment", cfg.qa_field, cfg.team_field,
+        cfg.owner_field, cfg.engineering_contact_field,
     ]
 
 
@@ -178,6 +184,8 @@ def ticket_from_issue(issue: dict, cfg: ReleasesConfig) -> Ticket:
         priority=_named(f.get("priority")),
         prd=prd,
         prd_files=prd_files,
+        owner=_person(f.get(cfg.owner_field)),
+        eng_contact=_person(f.get(cfg.engineering_contact_field)),
     )
 
 
@@ -350,6 +358,9 @@ class ReleaseMonitor:
         self._client = client
         self._org = org
         self._lock = threading.Lock()
+        # One pass at a time: the scheduler's and the page's refresh button.
+        self._run_lock = threading.Lock()
+        self._started = 0.0  # monotonic time the latest pass began
         self._snap = ReleasesSnapshot()
 
     @property
@@ -359,11 +370,28 @@ class ReleaseMonitor:
     def refresh(self) -> None:
         """One pass. Never raises; a version Jira cannot answer keeps what was
         last read for it, marked with the error."""
+        with self._run_lock:
+            self._refresh()
+
+    def refresh_now(self) -> None:
+        """The page's refresh button: a pass that starts after the click. If one
+        is under way, wait for it and run another (it may have read Jira before
+        the edit being looked for); if a pass began after the click while we
+        waited, that one will do, so many clicks cost one pass."""
+        asked = time.monotonic()
+        with self._run_lock:
+            if self._started > asked:
+                return
+            self._refresh()
+
+    def _refresh(self) -> None:
+        self._started = time.monotonic()
         previous = {r.name: r for r in self.snapshot().releases}
-        org, org_error, org_as_of = {}, "", ""
+        org, roles, org_error, org_as_of = {}, {}, "", ""
         if self._org is not None:
             try:
                 org = self._org.managers()
+                roles = org_roles(self._org.people())
                 org_error, org_as_of = self._org.error, self._org.as_of
             except Exception as exc:  # noqa: BLE001 - a bad EKB answer must not stop Jira
                 log.warning("releases: org chart: %r", exc)
@@ -375,7 +403,7 @@ class ReleaseMonitor:
             log.warning("releases: %s", exc)
             with self._lock:
                 self._snap = replace(self._snap, error=str(exc), org=org or self._snap.org,
-                                     org_error=org_error)
+                                     roles=roles or self._snap.roles, org_error=org_error)
             return
         out: list[ReleaseData] = []
         for wanted in tracked_versions(self._cfg, listed, date.today()):
@@ -393,7 +421,8 @@ class ReleaseMonitor:
                 out.append(ReleaseData(name=wanted.name, error=repr(exc)))
         with self._lock:
             self._snap = ReleasesSnapshot(releases=tuple(out), checked_at=datetime.now(UTC),
-                                          org=org, org_error=org_error, org_as_of=org_as_of)
+                                          org=org, roles=roles, org_error=org_error,
+                                          org_as_of=org_as_of)
 
     def snapshot(self) -> ReleasesSnapshot:
         with self._lock:
@@ -520,7 +549,40 @@ def milestone_dates(wanted: ReleaseVersion, data: ReleaseData) -> dict[str, date
     }
 
 
-def _ticket_view(t: Ticket, today: date, mrs: list[dict], browse: str) -> dict:
+def org_roles(people) -> dict[str, str]:
+    """casefolded name and email -> the person's role on the org chart."""
+    out: dict[str, str] = {}
+    for p in people:
+        for key in {str(p.get("name") or "").casefold(), str(p.get("email") or "")} - {""}:
+            out[key] = str(p.get("role") or "")
+    return out
+
+
+ENGINEERING_ROLES = frozenset({"dev", "sdet", "manager"})
+
+
+def worker_of(t: Ticket, manager_of, roles: dict[str, str]) -> str:
+    """Whose ring and lane a ticket goes in.
+
+    The assignee, when the org chart has them under an engineering manager. An
+    epic is often assigned to an executive or a product manager, though, with
+    the engineering people in its Owner and Engineering Contact fields: then
+    the first of those who is an engineer on the chart, the engineer before
+    their manager. Without such a person, still the assignee."""
+    def engineer(person: str) -> bool:
+        if not person or not manager_of(person):
+            return False
+        return not roles or roles.get(person.casefold(), "") in ENGINEERING_ROLES
+
+    if engineer(t.assignee):
+        return t.assignee
+    picks = [p for p in (t.owner, t.eng_contact) if engineer(p)]
+    picks.sort(key=lambda p: roles.get(p.casefold()) == "manager")  # stable: Owner first
+    return picks[0] if picks else t.assignee
+
+
+def _ticket_view(t: Ticket, today: date, mrs: list[dict], browse: str,
+                 worker: str = "") -> dict:
     return {
         "key": t.key,
         "summary": t.summary,
@@ -528,6 +590,10 @@ def _ticket_view(t: Ticket, today: date, mrs: list[dict], browse: str) -> dict:
         "status": t.status,
         "stage": t.stage,
         "assignee": t.assignee or NO_ASSIGNEE,
+        # who it is filed under, when that is not the assignee (Owner / Engineering Contact)
+        "worker": worker if worker and worker != t.assignee else "",
+        "owner": t.owner,
+        "eng_contact": t.eng_contact,
         "qa": t.qa_owner,
         "days": (today - t.since).days if t.since else None,
         "stuck": is_stuck(t, today),
@@ -573,12 +639,15 @@ def release_view(
     mrs_by_key: dict[str, list[dict]] | None = None,
     browse: str = "",
     org: dict[str, str] | None = None,
+    roles: dict[str, str] | None = None,
 ) -> dict:
     """Everything the Releases page draws for one version, as plain JSON.
 
-    A ticket belongs to its assignee, and the assignee to their manager: the
-    config's ``managers`` list first (an override), then EKB's org chart. A
-    manager with tickets of their own keeps them in their own ring."""
+    A ticket belongs to its assignee (or, when the assignee is no engineer, to
+    its Owner or Engineering Contact: see ``worker_of``), and that person to
+    their manager: the config's ``managers`` list first (an override), then
+    EKB's org chart. A manager with tickets of their own keeps them in their
+    own ring."""
     mrs_by_key = mrs_by_key or {}
     dates = milestone_dates(wanted, data)
     start = dates["kick_off"]
@@ -599,27 +668,31 @@ def release_view(
     # everybody. What differs is the state of their people's tickets, which
     # is the ring's colour and arc.
     org = org or {}
+    roles = roles or {}
     by_member = {m.casefold(): mg.name for mg in cfg.managers for m in mg.members}
-    assignees = {t.assignee for t in data.tickets if t.assignee}
 
     def manager_of(person: str) -> str:
         key = person.casefold()
         return by_member.get(key) or org.get(key, "")
+
+    worker = {t.key: worker_of(t, manager_of, roles) for t in data.tickets}
+    assignees = {w for w in worker.values() if w}
 
     # People who manage someone else on this release lead their own ring.
     leads = {manager_of(a).casefold() for a in assignees if manager_of(a)}
     leads |= {mg.name.casefold() for mg in cfg.managers}
 
     def group_of(t: Ticket) -> str:
-        if not t.assignee:
+        who = worker[t.key]
+        if not who:
             return NO_MANAGER
-        if t.assignee.casefold() in leads:
-            return t.assignee
-        return manager_of(t.assignee) or NO_MANAGER
+        if who.casefold() in leads:
+            return who
+        return manager_of(who) or NO_MANAGER
 
     groups: dict[str, dict[str, list[Ticket]]] = defaultdict(lambda: defaultdict(list))
     for t in data.tickets:
-        groups[group_of(t)][t.assignee or NO_ASSIGNEE].append(t)
+        groups[group_of(t)][worker[t.key] or NO_ASSIGNEE].append(t)
 
     known = bool(org or cfg.managers)
     order = sorted((g for g in groups if g != NO_MANAGER),
@@ -631,9 +704,10 @@ def release_view(
     unmapped = Counter()
     team_of: dict[str, str] = {}
     for t in data.tickets:
-        if t.assignee and t.assignee.casefold() not in leads and not manager_of(t.assignee):
-            unmapped[t.assignee] += 1
-            team_of.setdefault(t.assignee, t.team)
+        who = worker[t.key]
+        if who and who.casefold() not in leads and not manager_of(who):
+            unmapped[who] += 1
+            team_of.setdefault(who, t.team)
     unmapped_people = [{"name": n, "tickets": c, "team": team_of.get(n, "")}
                        for n, c in sorted(unmapped.items(), key=lambda kv: (-kv[1], kv[0]))]
 
@@ -664,7 +738,8 @@ def release_view(
             devs_out.append({
                 "name": dev, "initials": initials(dev), **h,
                 "epics": d_epics, "prd": _prd_counts(d_epics),
-                "tickets": [_ticket_view(t, today, mrs_by_key.get(t.key, []), browse)
+                "tickets": [_ticket_view(t, today, mrs_by_key.get(t.key, []), browse,
+                                         worker[t.key])
                             for t in sorted(tickets, key=lambda t: (RELEASE_STAGES.index(t.stage),
                                                                     t.parent_key, t.key))],
             })

@@ -466,6 +466,11 @@ class ReleasesConfig:
     external_release_field: str = "customfield_10116"
     qa_field: str = "customfield_10072"
     team_field: str = "customfield_10001"
+    # Who works on a ticket when its assignee is not an engineer on the org
+    # chart (an epic assigned to an executive or a product manager): the
+    # Owner, then the Engineering Contact.
+    owner_field: str = "customfield_10157"
+    engineering_contact_field: str = "customfield_10183"
     versions: tuple[ReleaseVersion, ...] = ()
     managers: tuple[ReleaseManager, ...] = ()
     stages: dict[str, tuple[str, ...]] = field(
@@ -1651,7 +1656,8 @@ def _parse_teams(raw: object) -> tuple[Team, ...]:
 
 _RELEASES_KEYS = frozenset({
     "project", "poll_interval_minutes", "external_release_field", "qa_field",
-    "team_field", "versions", "managers", "stages", "auto", "version_pattern",
+    "team_field", "owner_field", "engineering_contact_field", "versions", "managers",
+    "stages", "auto", "version_pattern",
     "max_releases", "ekb_url", "ekb_ca_file", "ekb_verify_ssl", "org_refresh_hours",
     "prd_pattern", "prd_signed_statuses",
 })
@@ -1689,7 +1695,9 @@ def _parse_releases(raw: object, base_dir: Path | None = None) -> ReleasesConfig
     fields: dict[str, str] = {}
     for key, default in (("external_release_field", "customfield_10116"),
                          ("qa_field", "customfield_10072"),
-                         ("team_field", "customfield_10001")):
+                         ("team_field", "customfield_10001"),
+                         ("owner_field", "customfield_10157"),
+                         ("engineering_contact_field", "customfield_10183")):
         value = str(raw.get(key) or default).strip()
         if not _FIELD_ID.match(value):
             raise ConfigError(f"releases.{key}: expected a Jira field id like customfield_10116")
